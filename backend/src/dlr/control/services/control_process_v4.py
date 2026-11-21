@@ -119,7 +119,9 @@ class ControlProcess:
     def instance_id(self) -> UUID:
         return self._instance
 
-    def check_authority(self, *, wait_for_renewal_retry: bool = False) -> None:
+    def check_authority(
+        self, *, wait_for_renewal_retry: bool = False, request_deadline: float = math.inf
+    ) -> None:
         """Reject operations once this process cannot prove its local lease."""
         if self._pid != os.getpid():
             raise TokenFenceUnavailable("control authority unavailable")
@@ -130,7 +132,7 @@ class ControlProcess:
                 or not self._registered
                 or now is None
                 or self._confirmed_until is None
-                or now >= self._confirmed_until
+                or now >= min(self._confirmed_until, request_deadline)
             ):
                 raise TokenFenceUnavailable("control authority unavailable")
             retry = None
@@ -139,17 +141,19 @@ class ControlProcess:
                     retry = self._renewal_retry
                 if retry is None:
                     raise TokenFenceUnavailable("control authority unavailable")
-            wait_until = min(self._confirmed_until, now + _WORKER_RENEWAL_RETRY_WAIT_SECONDS)
+            wait_until = min(
+                self._confirmed_until, request_deadline, now + _WORKER_RENEWAL_RETRY_WAIT_SECONDS
+            )
         if retry is not None:
             # This is only used before the caller's transaction has obtained
-            # a fence. Waiting cannot extend either process's old deadline.
+            # a fence. Waiting cannot extend the old Control or request deadline.
             if not retry.finished.wait(wait_until - now) or not retry.confirmed:
                 raise TokenFenceUnavailable("control authority unavailable")
             with self._lock:
                 resumed = self._clock_locked()
                 if resumed is None or resumed >= wait_until:
                     raise TokenFenceUnavailable("control authority unavailable")
-            self.check_authority()
+            self.check_authority(request_deadline=request_deadline)
             return
         try:
             if (

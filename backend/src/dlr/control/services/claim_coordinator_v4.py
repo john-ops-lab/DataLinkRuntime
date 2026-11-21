@@ -670,21 +670,25 @@ class _ClaimSlot:
                 raise ClaimUnavailable("Claim unavailable")
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
-            timeout = min(5.0, entry.deadline - _clock())
+            now = _clock()
+            input_cutoff = math.nextafter(now + 5.0, -math.inf)
+            deadline = min(entry.deadline, input_cutoff)
+            timeout = deadline - now
             if timeout <= 0:
                 raise ClaimUnavailable("Claim unavailable")
             entry.state = "finalizing"
             # Freeze before the child enters finalize, including its DB/IPC
             # work. Neither a later GET nor a renewal can restart this clock.
-            entry.input_cutoff = math.nextafter(_clock() + 5.0, -math.inf)
+            entry.input_cutoff = input_cutoff
             entry.channel.settimeout(timeout)
+        phase = "child_commit_reply"
         try:
             _send_frame(
                 entry.channel,
                 {
                     "op": "finalize",
                     "instance_proof": instance_proof,
-                    "input_cutoff": entry.input_cutoff,
+                    "input_cutoff": input_cutoff,
                 },
             )
             response = _read_frame(entry.channel)
@@ -730,15 +734,20 @@ class _ClaimSlot:
                 or candidate.revision != 1
             ):
                 raise ClaimUnavailable("Claim unavailable")
-            entry.authority.check_authority()
+            phase = "authority_after_child_commit"
+            # The child has committed and this caller holds no database lock.
+            # Give a known, rolled-back renewal conflict its existing retry window.
+            entry.authority.check_authority(wait_for_renewal_retry=True, request_deadline=deadline)
+            phase = "observe_committed_candidate"
             self._check_envelope(entry.envelope, entry=entry)
             proof = entry.authority.observe_attempt_candidate(
                 candidate, credential, instance_proof, action
             )
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
-            if _clock() >= entry.deadline:
+            if _clock() >= deadline:
                 raise ClaimUnavailable("Claim unavailable")
+            phase = "child_handoff"
             if settings.control_ha_slot is None:
                 self._retain_result_from_claim(
                     entry,
@@ -748,13 +757,15 @@ class _ClaimSlot:
                 )
             elif not self._expire(entry):
                 raise ClaimUnavailable("Claim transport cleanup unconfirmed")
+            phase = "authority_before_response"
             entry.authority.check_authority()
-            if _clock() >= entry.deadline:
+            if _clock() >= deadline:
                 raise ClaimUnavailable("Claim unavailable")
             return proof
         except BaseException as error:
             if not isinstance(error, Exception):
                 raise
+            logger.warning("Control Claim finalize unavailable: phase=%s", phase)
             raise ClaimUnavailable("Claim unavailable") from None
         finally:
             self._expire(entry)

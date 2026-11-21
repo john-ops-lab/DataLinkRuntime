@@ -65,7 +65,7 @@ def _world(seconds=10, slots=None, real_resources=False):
         deadline = module._clock() + seconds
         authority = SimpleNamespace(
             _sessions=sessionmaker(bind=engine),
-            check_authority=lambda: None,
+            check_authority=Mock(),
             claim_child_identity=lambda: ("22222222-2222-4222-8222-222222222222", "test", deadline),
             _deployment=SimpleNamespace(worker_proof_signing_key=b"s" * 32),
         )

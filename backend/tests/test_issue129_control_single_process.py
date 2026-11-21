@@ -1,7 +1,9 @@
 """Dedicated remote-mode admission uses real PostgreSQL transactions."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -9,6 +11,7 @@ from sqlalchemy import event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from dlr.common.config import Settings
+from dlr.control.services import claim_coordinator_v4 as claim
 from dlr.control.services import control_cluster_identity as control
 from dlr.control.services import control_process_v4 as lifecycle
 from dlr.control.services.control_declaration_v4 import DeploymentDeclaration
@@ -378,6 +381,150 @@ def test_worker_first_fence_waits_only_for_the_confirmed_control_retry(
         assert process._renewal_retry is None
     finally:
         process._finish()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["confirmed", "commit_unknown", "claim_deadline", "finalize_deadline"]
+)
+def test_committed_claim_waits_for_confirmed_control_renewal(
+    test_engine, session_factory, declaration, monkeypatch, outcome
+):
+    retry_started, release_retry = Event(), Event()
+    renewals = []
+    renew_control = control.renew_control
+
+    class RenewalSession(Session):
+        def commit(self):
+            super().commit()
+            if outcome == "commit_unknown" and retry_started.is_set():
+                raise OSError("renewal commit acknowledgement unavailable")
+
+    def renew(session, *args, **kwargs):
+        renewals.append(session)
+        if len(renewals) == 2:
+            retry_started.set()
+            assert release_retry.wait(4)
+        return renew_control(session, *args, **kwargs)
+
+    offset = 0.0
+
+    def clock():
+        return time.monotonic() + offset
+
+    def observe(*_args):
+        process.check_authority()
+        return "observed-attempt-proof"
+
+    monkeypatch.setattr(claim, "_clock", clock)
+    monkeypatch.setattr(lifecycle, "_cache_clock", clock)
+    factory = sessionmaker(bind=test_engine, class_=RenewalSession, expire_on_commit=False)
+    process = _process(factory, declaration, monkeypatch)
+    assert process._cycle()
+    monkeypatch.setattr(control, "renew_control", renew)
+    monkeypatch.setattr(claim.settings, "control_ha_slot", "a")
+    observer = Mock(side_effect=observe)
+    monkeypatch.setattr(process, "observe_attempt_candidate", observer)
+    slot = claim._ClaimSlot()
+    reap = Mock(return_value=True)
+    monkeypatch.setattr(slot, "_discard_unpublished", reap)
+    entry = claim._Claim(
+        process=Mock(),
+        spawn=Mock(),
+        pidfd=3,
+        channel=Mock(),
+        envelope=Mock(),
+        authority=process,
+        token="proposal",
+        credential="credential",
+        worker_id=2,
+        instance_id=uuid4(),
+        generation=1,
+        deadline=clock() + (4.0 if outcome == "claim_deadline" else 20.0),
+        decision="EXECUTE",
+        size=0,
+        state="ready",
+    )
+    slot._current = entry
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        limited = outcome in {"claim_deadline", "finalize_deadline"}
+
+        def committed_frame(_channel):
+            nonlocal offset, renewal
+            with session_factory() as child:
+                control.assert_live_control(
+                    child,
+                    declaration,
+                    instance_id=process.instance_id,
+                    instance_token=process._token,
+                )
+                renewal = executor.submit(process._cycle)
+                assert retry_started.wait(3)
+                child.commit()
+            retry = process._renewal_retry
+            assert retry is not None
+            assert not retry.finished.is_set()
+            with pytest.raises(TokenFenceUnavailable):
+                process.check_authority()
+            real_wait = retry.finished.wait
+
+            def wait(seconds):
+                observer.assert_not_called()
+                if limited:
+                    assert 0 < seconds <= 0.2
+                else:
+                    release_retry.set()
+                return real_wait(seconds)
+
+            monkeypatch.setattr(retry.finished, "wait", wait)
+            if limited:
+                assert entry.input_cutoff is not None
+                offset = min(entry.deadline, entry.input_cutoff) - time.monotonic() - 0.2
+            return {
+                "state": "committed",
+                "candidate": {
+                    "worker_id": entry.worker_id,
+                    "attempt_id": 3,
+                    "instance_id": str(entry.instance_id),
+                    "generation": entry.generation,
+                    "fencing_token": 1,
+                    "revision": 1,
+                    "candidate_id": str(uuid4()),
+                },
+                "action": {"attempt_id": 3, "fencing_token": 1, "claim_token": "x" * 32},
+                "execution_timeout_seconds": 60,
+                "result_idle_until": clock() + 90,
+            }
+
+        renewal = None
+        monkeypatch.setattr(claim, "_read_frame", committed_frame)
+        finalize = dict(
+            token=entry.token,
+            worker_id=entry.worker_id,
+            instance_id=entry.instance_id,
+            generation=entry.generation,
+            credential=entry.credential,
+            instance_proof="instance-proof",
+        )
+        try:
+            if outcome == "confirmed":
+                assert slot.finalize(**finalize) == "observed-attempt-proof"
+                observer.assert_called_once()
+            else:
+                with pytest.raises(claim.ClaimUnavailable):
+                    slot.finalize(**finalize)
+                observer.assert_not_called()
+            reap.assert_called_once()
+        finally:
+            release_retry.set()
+            try:
+                assert renewal is not None
+                if outcome == "commit_unknown":
+                    with pytest.raises(OSError, match="acknowledgement unavailable"):
+                        renewal.result(timeout=4)
+                else:
+                    assert renewal.result(timeout=4)
+            finally:
+                process._finish()
 
 
 @pytest.mark.parametrize(
