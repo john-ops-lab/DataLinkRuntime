@@ -23,6 +23,10 @@ from dlr.worker.attempt_session_v4 import (
 )
 from dlr.worker.client import V4Renewal, _v4_lease_clock
 
+# Renew while work is still supervised so a natural exit has time for both
+# five-second result requests and the local result handoff.
+_RESULT_HANDOFF_RESERVE_SECONDS = 12.0
+
 
 @dataclass(frozen=True)
 class ExecutionObservation:
@@ -171,9 +175,15 @@ class SupervisedExecution:
                 deadline = attempt.local_deadline()
                 if now >= deadline or self._stop.is_set():
                     raise ValueError("Attempt authority unavailable")
-                delay = min(
-                    float(self._staged.prepared.renew_seconds), max(0.1, deadline - now - 2)
+                remaining = deadline - now
+                normal_delay = min(
+                    float(self._staged.prepared.renew_seconds), max(0.1, remaining - 2.0)
                 )
+                delay = normal_delay
+                if not self._staged.preparation_only and not self._physical_done.is_set():
+                    # The successor guard can still equal the previous deadline.
+                    # Avoid a tight loop while the instance guard catches up.
+                    delay = min(delay, max(1.0, remaining - _RESULT_HANDOFF_RESERVE_SECONDS))
                 end = now + delay
                 while not self._done.is_set() and not self._stop.is_set():
                     remaining = end - _v4_lease_clock()
@@ -187,6 +197,8 @@ class SupervisedExecution:
                 with self._renewal_lock:
                     if self._force_stopping.is_set() or self._done.is_set():
                         return
+                    if delay < normal_delay and self._physical_done.is_set():
+                        continue
                     renewed = self._renew_supervisor(attempt)
                     if (
                         renewed is not None

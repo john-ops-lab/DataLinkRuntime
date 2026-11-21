@@ -1,0 +1,52 @@
+"""Attempt renewal should leave room for result handoff while the task runs."""
+
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from dlr.worker import execution_supervision_v4 as supervision
+
+
+@pytest.mark.parametrize(
+    ("remaining", "preparation_only", "stops_while_waiting", "expected_delay"),
+    [
+        (13.0, False, False, 1.0),
+        (8.0, False, False, 1.0),
+        (13.0, True, False, 11.0),
+        (13.0, False, True, 11.0),
+    ],
+)
+def test_result_budget_advances_only_live_task_renewals(
+    monkeypatch, remaining, preparation_only, stops_while_waiting, expected_delay
+):
+    now = 100.0
+    deadline = now + remaining
+    renewals = []
+    attempt = SimpleNamespace(local_deadline=lambda: deadline)
+    staged = SimpleNamespace(
+        preparation_only=preparation_only,
+        prepared=SimpleNamespace(attempt=attempt, renew_seconds=15),
+    )
+    owner = supervision.SupervisedExecution(staged, None, None, None, Event(), deadline)
+
+    def wait(delay):
+        nonlocal now
+        now += delay
+        if stops_while_waiting:
+            owner._physical_done.set()
+        return False
+
+    def renew(session):
+        assert session is attempt
+        renewals.append(now)
+        owner._done.set()
+
+    monkeypatch.setattr(supervision, "_v4_lease_clock", lambda: now)
+    monkeypatch.setattr(owner._done, "wait", wait)
+    monkeypatch.setattr(owner, "_renew_supervisor", renew)
+
+    owner._renew()
+
+    assert renewals == [pytest.approx(100.0 + expected_delay)]
+    assert not owner._stop.is_set()
