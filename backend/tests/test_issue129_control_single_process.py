@@ -3,6 +3,7 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ from sqlalchemy import event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from dlr.common.config import Settings
+from dlr.control.schemas.reliable_runtime import AttemptActionBody
+from dlr.control.services import attempt_lease_candidates_v4 as attempt_candidates
 from dlr.control.services import claim_coordinator_v4 as claim
 from dlr.control.services import control_cluster_identity as control
 from dlr.control.services import control_process_v4 as lifecycle
@@ -208,7 +211,11 @@ def test_control_renewal_row_contention(
             with pytest.raises(TokenFenceUnavailable):
                 process.check_authority()
             if len(renewals) == 1:
-                assert process._renewal_retry is None
+                pending = process._renewal_retry
+                if outcome == "already_unknown":
+                    assert pending is None
+                else:
+                    assert pending is not None and not pending.rolled_back
                 with pytest.raises(TokenFenceUnavailable):
                     process.check_authority(wait_for_renewal_retry=True)
             super().rollback()
@@ -411,9 +418,9 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
     def clock():
         return time.monotonic() + offset
 
-    def observe(*_args):
+    def observe(_session, **_fields):
         process.check_authority()
-        return "observed-attempt-proof"
+        return SimpleNamespace(token="observed-attempt-proof")
 
     monkeypatch.setattr(claim, "_clock", clock)
     monkeypatch.setattr(lifecycle, "_cache_clock", clock)
@@ -423,7 +430,9 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
     monkeypatch.setattr(control, "renew_control", renew)
     monkeypatch.setattr(claim.settings, "control_ha_slot", "a")
     observer = Mock(side_effect=observe)
-    monkeypatch.setattr(process, "observe_attempt_candidate", observer)
+    monkeypatch.setattr(process, "worker_fence", lambda _: Mock())
+    monkeypatch.setattr(process, "worker_proof_authority", lambda _: object())
+    monkeypatch.setattr(attempt_candidates, "_issue_in_session", observer)
     slot = claim._ClaimSlot()
     reap = Mock(return_value=True)
     monkeypatch.setattr(slot, "_discard_unpublished", reap)
@@ -527,6 +536,98 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
                     assert renewal.result(timeout=4)
             finally:
                 process._finish()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["confirmed", "renewal_rollback_unknown", "readback_close_unknown"]
+)
+def test_claim_readback_releases_its_row_lock_before_resuming_renewal(
+    test_engine, declaration, monkeypatch, outcome
+):
+    rollback_started, readback_closed = Event(), Event()
+    renewals, readbacks = [], []
+    renew_control = control.renew_control
+
+    class ObservedSession(Session):
+        def rollback(self):
+            if renewals and self is renewals[0]:
+                rollback_started.set()
+                assert readback_closed.wait(4)
+                super().rollback()
+                if outcome == "renewal_rollback_unknown":
+                    raise OSError("renewal rollback unconfirmed")
+                return
+            super().rollback()
+
+        def close(self):
+            super().close()
+            if readbacks and self is readbacks[0]:
+                readback_closed.set()
+                if outcome == "readback_close_unknown":
+                    raise OSError("readback close unconfirmed")
+
+    def renew(session, *args, **kwargs):
+        renewals.append(session)
+        return renew_control(session, *args, **kwargs)
+
+    factory = sessionmaker(bind=test_engine, class_=ObservedSession, expire_on_commit=False)
+    process = _process(factory, declaration, monkeypatch)
+    assert process._cycle()
+    monkeypatch.setattr(control, "renew_control", renew)
+    monkeypatch.setattr(process, "worker_proof_authority", lambda _: object())
+    candidate = attempt_candidates.AttemptCandidateRef(2, 3, uuid4(), 1, 1, 1, uuid4())
+    action = AttemptActionBody(attempt_id=3, fencing_token=1, claim_token="x" * 32)
+
+    def fence(session):
+        process.assert_live(session)
+        return Mock()
+
+    monkeypatch.setattr(process, "worker_fence", fence)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            renewal = None
+
+            def issue(session, **kwargs):
+                nonlocal renewal
+                assert kwargs["expected"] is candidate
+                readbacks.append(session)
+                if len(readbacks) == 1:
+                    renewal = executor.submit(process._cycle)
+                    assert rollback_started.wait(3)
+                    assert not readback_closed.is_set()
+                else:
+                    assert readback_closed.is_set() and session is not readbacks[0]
+                    process.check_authority()
+                return SimpleNamespace(token=f"readback-{len(readbacks)}")
+
+            monkeypatch.setattr(attempt_candidates, "_issue_in_session", issue)
+            args = (candidate, "credential", "instance-proof", action)
+            now = lifecycle._cache_clock()
+            assert now is not None
+            deadline = now + 4.0
+            try:
+                if outcome == "confirmed":
+                    assert (
+                        process.observe_attempt_candidate(*args, claim_deadline=deadline)
+                        == "readback-2"
+                    )
+                    assert len(readbacks) == 2
+                else:
+                    error = (
+                        OSError if outcome == "readback_close_unknown" else TokenFenceUnavailable
+                    )
+                    with pytest.raises(error):
+                        process.observe_attempt_candidate(*args, claim_deadline=deadline)
+                    assert len(readbacks) == 1
+            finally:
+                assert renewal is not None
+                if outcome == "renewal_rollback_unknown":
+                    with pytest.raises(OSError, match="renewal rollback unconfirmed"):
+                        renewal.result(timeout=4)
+                else:
+                    assert renewal.result(timeout=4)
+    finally:
+        process._finish()
 
 
 @pytest.mark.parametrize(

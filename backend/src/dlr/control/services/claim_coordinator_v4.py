@@ -734,15 +734,12 @@ class _ClaimSlot:
                 or candidate.revision != 1
             ):
                 raise ClaimUnavailable("Claim unavailable")
-            phase = "authority_after_child_commit"
-            # The child has committed and this caller holds no database lock.
-            # Give a known, rolled-back renewal conflict its existing retry window.
-            entry.authority.check_authority(wait_for_renewal_retry=True, request_deadline=deadline)
             phase = "observe_committed_candidate"
             self._check_envelope(entry.envelope, entry=entry)
             proof = entry.authority.observe_attempt_candidate(
-                candidate, credential, instance_proof, action
+                candidate, credential, instance_proof, action, claim_deadline=deadline
             )
+            phase = "authority_after_observation"
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
             if _clock() >= deadline:

@@ -19,7 +19,7 @@ from dlr.worker import execution_supervision_v4 as supervision
     [
         (13.0, False, False, 0.0, (1.0,)),
         (13.0, False, False, 0.0, (1.0, 2.0)),
-        (13.0, False, False, 10.0, (1.0, 11.0)),
+        (13.0, False, False, 8.0, (1.0, 9.0)),
         (8.0, False, False, 0.0, (1.0,)),
         (20.0, False, False, 0.0, (8.0,)),
         (2.5, False, False, 0.0, (0.5,)),
