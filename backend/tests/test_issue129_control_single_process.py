@@ -447,6 +447,7 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
     slot._current = entry
     with ThreadPoolExecutor(max_workers=1) as executor:
         limited = outcome in {"claim_deadline", "finalize_deadline"}
+        waits = []
 
         def committed_frame(_channel):
             nonlocal offset, renewal
@@ -468,10 +469,8 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
             real_wait = retry.finished.wait
 
             def wait(seconds):
-                observer.assert_not_called()
-                if limited:
-                    assert 0 < seconds <= 0.2
-                else:
+                waits.append(seconds)
+                if not limited:
                     release_retry.set()
                 return real_wait(seconds)
 
@@ -513,6 +512,9 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
                 with pytest.raises(claim.ClaimUnavailable):
                     slot.finalize(**finalize)
                 observer.assert_not_called()
+            assert len(waits) == 1
+            if limited:
+                assert 0 < waits[0] <= 0.2
             reap.assert_called_once()
         finally:
             release_retry.set()

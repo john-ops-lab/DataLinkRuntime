@@ -9,19 +9,20 @@ from dlr.worker import execution_supervision_v4 as supervision
 
 
 @pytest.mark.parametrize(
-    ("remaining", "preparation_only", "stops_while_waiting", "expected_delay"),
+    ("remaining", "preparation_only", "stops_while_waiting", "expected_offsets"),
     [
-        (13.0, False, False, 1.0),
-        (8.0, False, False, 1.0),
-        (20.0, False, False, 8.0),
-        (2.5, False, False, 0.5),
-        (13.0, True, False, 11.0),
-        (13.0, False, True, 11.0),
-        (20.0, False, True, 15.0),
+        (13.0, False, False, (1.0,)),
+        (13.0, False, False, (1.0, 2.0)),
+        (8.0, False, False, (1.0,)),
+        (20.0, False, False, (8.0,)),
+        (2.5, False, False, (0.5,)),
+        (13.0, True, False, (11.0,)),
+        (13.0, False, True, (11.0,)),
+        (20.0, False, True, (15.0,)),
     ],
 )
 def test_result_budget_advances_only_live_task_renewals(
-    monkeypatch, remaining, preparation_only, stops_while_waiting, expected_delay
+    monkeypatch, remaining, preparation_only, stops_while_waiting, expected_offsets
 ):
     now = 100.0
     deadline = now + remaining
@@ -43,7 +44,8 @@ def test_result_budget_advances_only_live_task_renewals(
     def renew(session):
         assert session is attempt
         renewals.append(now)
-        owner._done.set()
+        if len(renewals) == len(expected_offsets):
+            owner._done.set()
 
     monkeypatch.setattr(supervision, "_v4_lease_clock", lambda: now)
     monkeypatch.setattr(owner._done, "wait", wait)
@@ -51,5 +53,5 @@ def test_result_budget_advances_only_live_task_renewals(
 
     owner._renew()
 
-    assert renewals == [pytest.approx(100.0 + expected_delay)]
+    assert renewals == pytest.approx([100.0 + offset for offset in expected_offsets])
     assert not owner._stop.is_set()
