@@ -13,8 +13,11 @@ from dlr.worker import execution_supervision_v4 as supervision
     [
         (13.0, False, False, 1.0),
         (8.0, False, False, 1.0),
+        (20.0, False, False, 8.0),
+        (2.5, False, False, 0.5),
         (13.0, True, False, 11.0),
         (13.0, False, True, 11.0),
+        (20.0, False, True, 15.0),
     ],
 )
 def test_result_budget_advances_only_live_task_renewals(

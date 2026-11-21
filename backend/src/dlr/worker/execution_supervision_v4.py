@@ -176,36 +176,39 @@ class SupervisedExecution:
                 if now >= deadline or self._stop.is_set():
                     raise ValueError("Attempt authority unavailable")
                 remaining = deadline - now
-                normal_delay = min(
+                normal_at = now + min(
                     float(self._staged.prepared.renew_seconds), max(0.1, remaining - 2.0)
                 )
-                delay = normal_delay
+                early_at = normal_at
                 if not self._staged.preparation_only and not self._physical_done.is_set():
                     # The successor guard can still equal the previous deadline.
                     # Avoid a tight loop while the instance guard catches up.
-                    delay = min(delay, max(1.0, remaining - _RESULT_HANDOFF_RESERVE_SECONDS))
-                end = now + delay
-                while not self._done.is_set() and not self._stop.is_set():
-                    remaining = end - _v4_lease_clock()
-                    if remaining <= 0:
-                        break
-                    self._done.wait(min(remaining, 0.2))
-                if self._done.is_set():
-                    return
-                if self._stop.is_set():
-                    raise ValueError("Attempt stopped")
-                with self._renewal_lock:
-                    if self._force_stopping.is_set() or self._done.is_set():
+                    early_at = min(
+                        normal_at, now + max(1.0, remaining - _RESULT_HANDOFF_RESERVE_SECONDS)
+                    )
+                for end in (early_at, normal_at):
+                    while not self._done.is_set() and not self._stop.is_set():
+                        remaining = end - _v4_lease_clock()
+                        if remaining <= 0:
+                            break
+                        self._done.wait(min(remaining, 0.2))
+                    if self._done.is_set():
                         return
-                    if delay < normal_delay and self._physical_done.is_set():
-                        continue
-                    renewed = self._renew_supervisor(attempt)
-                    if (
-                        renewed is not None
-                        and renewed - _v4_lease_clock() > 2.5
-                        and attempt.progress(self._collector.take_progress())
-                    ):
-                        raise ValueError("Attempt cancelled")
+                    if self._stop.is_set():
+                        raise ValueError("Attempt stopped")
+                    with self._renewal_lock:
+                        if self._force_stopping.is_set() or self._done.is_set():
+                            return
+                        if end < normal_at and self._physical_done.is_set():
+                            continue
+                        renewed = self._renew_supervisor(attempt)
+                        if (
+                            renewed is not None
+                            and renewed - _v4_lease_clock() > 2.5
+                            and attempt.progress(self._collector.take_progress())
+                        ):
+                            raise ValueError("Attempt cancelled")
+                    break
         except AttemptForceStopRequested as error:
             self._request_force_stop(error.operation_id)
         except BaseException:
