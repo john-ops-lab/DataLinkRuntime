@@ -30,11 +30,16 @@ from dlr.control.services import attempt as attempt_service
 from dlr.control.services import attempt_lease_candidates_v4 as candidates
 from dlr.control.services import worker_availability
 from dlr.control.services.claim_coordinator_v4 import ClaimCoordinator
-from dlr.control.services.control_process_v4 import ControlProcess
+from dlr.control.services.control_process_v4 import (
+    ControlProcess,
+    _cache_clock,
+    _RenewalPending,
+)
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(db.get_session)]
 _MAX_ACTION_BYTES = 4096
+_RENEW_REQUEST_SECONDS = 5.0
 
 
 def _anticipate_result(
@@ -99,81 +104,101 @@ def _start(
 ) -> JSONResponse:
     credential, instance, generation, instance_proof = _proved_identity(request, worker_id)
     attempt_proof = _one_header(request, "x-dlr-worker-attempt-proof")
+    started = _cache_clock()
+    if started is None:
+        raise _error(503)
+    deadline = started + _RENEW_REQUEST_SECONDS
     try:
         process = _process(request)
+    except Exception:  # noqa: BLE001 - do not disclose process state
+        _rollback(session)
+        raise _error(503) from None
 
-        def verify() -> tuple[Execution, ExecutionAttempt]:
-            authority = process.worker_proof_authority(session)
-            candidates.validate_current_attempt_proof(
-                session,
-                worker_id=worker_id,
-                attempt_id=attempt_id,
-                credential=credential,
-                instance_id=instance,
-                generation=generation,
-                instance_proof=instance_proof,
-                attempt_proof=attempt_proof,
-                action=action,
-                authority=authority,
-            )
-            attempt = session.get(ExecutionAttempt, attempt_id)
-            execution = session.get(Execution, attempt.execution_id) if attempt else None
-            if attempt is None or execution is None:
+    def verify() -> tuple[Execution, ExecutionAttempt]:
+        authority = process.worker_proof_authority(session, request_deadline=deadline)
+        candidates.validate_current_attempt_proof(
+            session,
+            worker_id=worker_id,
+            attempt_id=attempt_id,
+            credential=credential,
+            instance_id=instance,
+            generation=generation,
+            instance_proof=instance_proof,
+            attempt_proof=attempt_proof,
+            action=action,
+            authority=authority,
+        )
+        attempt = session.get(ExecutionAttempt, attempt_id)
+        execution = session.get(Execution, attempt.execution_id) if attempt else None
+        if attempt is None or execution is None:
+            raise candidates.AttemptLeaseCandidateError("Attempt unavailable")
+        return execution, attempt
+
+    while True:
+        try:
+            fence = process.worker_fence(session, request_deadline=deadline)
+            execution, attempt = verify()
+            if execution.cancel_requested:
+                session.rollback()
+                return JSONResponse(
+                    {
+                        "decision": "ACK_NOOP",
+                        "reason": "cancel_requested",
+                        "attempt_id": attempt_id,
+                        "cancel_requested": True,
+                    },
+                    headers=_HEADERS,
+                )
+            if attempt.status == "claimed":
+                attempt.status = "running"
+                attempt.started_at = worker_availability.current_time(session)
+                session.flush()
+                execution, attempt = verify()
+                if execution.cancel_requested or attempt.status != "running":
+                    raise candidates.AttemptLeaseCandidateError("Attempt unavailable")
+                fence.check()
+                process.check_authority(request_deadline=deadline)
+                session.commit()
+                process.check_authority(request_deadline=deadline)
+            elif attempt.status != "running":
                 raise candidates.AttemptLeaseCandidateError("Attempt unavailable")
-            return execution, attempt
+            else:
+                session.rollback()
 
-        fence = process.worker_fence(session)
-        execution, attempt = verify()
-        if execution.cancel_requested:
-            session.rollback()
-            return JSONResponse(
-                {
-                    "decision": "ACK_NOOP",
-                    "reason": "cancel_requested",
-                    "attempt_id": attempt_id,
-                    "cancel_requested": True,
-                },
-                headers=_HEADERS,
-            )
-        if attempt.status == "claimed":
-            attempt.status = "running"
-            attempt.started_at = worker_availability.current_time(session)
-            session.flush()
+            # A timely commit check is not evidence that COMMIT finished in time.
+            # Observe the running state in a new fenced transaction before reply.
+            fence = process.worker_fence(session, request_deadline=deadline)
             execution, attempt = verify()
             if execution.cancel_requested or attempt.status != "running":
                 raise candidates.AttemptLeaseCandidateError("Attempt unavailable")
             fence.check()
-            process.check_authority()
-            session.commit()
-            process.check_authority()
-        elif attempt.status != "running":
-            raise candidates.AttemptLeaseCandidateError("Attempt unavailable")
-        else:
+            process.check_authority(request_deadline=deadline)
             session.rollback()
-
-        # A timely commit check is not evidence that COMMIT finished in time.
-        # Observe the running state in a new fenced transaction before reply.
-        fence = process.worker_fence(session)
-        execution, attempt = verify()
-        if execution.cancel_requested or attempt.status != "running":
-            raise candidates.AttemptLeaseCandidateError("Attempt unavailable")
-        fence.check()
-        process.check_authority()
-        session.rollback()
-        _anticipate_result(request, process, (worker_id, attempt_id, credential, attempt_proof))
-        process.check_authority()
-        return JSONResponse(
-            {
-                "decision": "ACK_NOOP",
-                "reason": "started",
-                "attempt_id": attempt_id,
-                "cancel_requested": False,
-            },
-            headers=_HEADERS,
-        )
-    except Exception:  # noqa: BLE001 - commit or observation may be unknown
-        _rollback(session)
-        raise _error(503) from None
+            _anticipate_result(request, process, (worker_id, attempt_id, credential, attempt_proof))
+            process.check_authority(request_deadline=deadline)
+            return JSONResponse(
+                {
+                    "decision": "ACK_NOOP",
+                    "reason": "started",
+                    "attempt_id": attempt_id,
+                    "cancel_requested": False,
+                },
+                headers=_HEADERS,
+            )
+        except _RenewalPending as error:
+            # Wait without locks, then replay so a committed start is only read back.
+            try:
+                session.rollback()
+            except Exception:  # noqa: BLE001 - rollback failure leaves session state unknown
+                raise _error(503) from None
+            try:
+                process._await_renewal(error.retry, min(error.wait_until, deadline))
+            except Exception:  # noqa: BLE001 - renewal confirmation may be unknown
+                _rollback(session)
+                raise _error(503) from None
+        except Exception:  # noqa: BLE001 - commit or observation may be unknown
+            _rollback(session)
+            raise _error(503) from None
 
 
 def _renew(
@@ -182,6 +207,10 @@ def _renew(
     credential, instance, generation, instance_proof = _proved_identity(request, worker_id)
     attempt_proof = _one_header(request, "x-dlr-worker-attempt-proof")
     try:
+        started = _cache_clock()
+        if started is None:
+            raise ValueError("Attempt renewal clock unavailable")
+        deadline = started + _RENEW_REQUEST_SECONDS
         process = _process(request)
         fence = process.worker_fence(session)
         authority = process.worker_proof_authority(session)
@@ -206,12 +235,18 @@ def _renew(
                 {"stop_requested": True, "operation_id": str(error.operation_id)}, headers=_HEADERS
             )
         fence.check()
-        process.check_authority()
+        process.check_authority(request_deadline=deadline)
         session.commit()
-        process.check_authority()
-        proof = process.observe_attempt_candidate(candidate, credential, instance_proof, action)
+        proof = process.observe_attempt_candidate(
+            candidate,
+            credential,
+            instance_proof,
+            action,
+            request_deadline=deadline,
+            lock_adapter=False,
+        )
         _anticipate_result(request, process, (worker_id, attempt_id, credential, proof))
-        process.check_authority()
+        process.check_authority(request_deadline=deadline)
         return JSONResponse({"attempt_proof": proof}, headers=_HEADERS)
     except Exception:  # noqa: BLE001 - commit or observation may be unknown
         _rollback(session)

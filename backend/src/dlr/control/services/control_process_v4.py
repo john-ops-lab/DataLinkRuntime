@@ -207,9 +207,12 @@ class ControlProcess:
         *,
         issue_credentials: bool = False,
         wait_for_renewal_retry: bool = False,
+        request_deadline: float = math.inf,
     ) -> Fence:
         """Acquire the database fence before taking any Worker business lock."""
-        self.check_authority(wait_for_renewal_retry=wait_for_renewal_retry)
+        self.check_authority(
+            wait_for_renewal_retry=wait_for_renewal_retry, request_deadline=request_deadline
+        )
         fence = acquire_worker_fence(
             session,
             self._deployment.authority,
@@ -217,7 +220,7 @@ class ControlProcess:
             instance_token=self._token,
             mode="issuance" if issue_credentials else "operation",
         )
-        self.check_authority()
+        self.check_authority(request_deadline=request_deadline)
         return fence
 
     def claim_child_identity(self) -> tuple[str, str, float]:
@@ -240,16 +243,18 @@ class ControlProcess:
                 raise TokenFenceUnavailable("control authority unavailable")
             return str(self._instance), self._token, self._confirmed_until
 
-    def worker_proof_authority(self, session: Session) -> lease_candidates.ProofAuthority:
+    def worker_proof_authority(
+        self, session: Session, *, request_deadline: float = math.inf
+    ) -> lease_candidates.ProofAuthority:
         """Bind signatures to the current authority and protected candidate storage."""
-        self.check_authority()
+        self.check_authority(request_deadline=request_deadline)
         if (
             candidate_storage.inspect_candidate_storage(session, expected_schema="public").state
             != "observed"
         ):
             raise TokenFenceUnavailable("worker proof unavailable")
         result = proof_authority.for_transaction(session, self._deployment)
-        self.check_authority()
+        self.check_authority(request_deadline=request_deadline)
         return result
 
     def observe_worker_candidate(
@@ -275,10 +280,11 @@ class ControlProcess:
         instance_proof: str,
         action: AttemptActionBody,
         *,
-        claim_deadline: float | None = None,
+        request_deadline: float | None = None,
+        lock_adapter: bool = True,
     ) -> str:
         """Observe a committed Attempt before returning its execution proof."""
-        deadline = math.inf if claim_deadline is None else claim_deadline
+        deadline = math.inf if request_deadline is None else request_deadline
 
         def observe() -> str:
             self.check_authority(request_deadline=deadline)
@@ -293,6 +299,7 @@ class ControlProcess:
                         instance_proof=instance_proof,
                         action=action,
                         authority=authority,
+                        lock_adapter=lock_adapter,
                     )
                     fence.check()
                     self.check_authority(request_deadline=deadline)
@@ -304,7 +311,7 @@ class ControlProcess:
         try:
             return observe()
         except _RenewalPending as error:
-            if claim_deadline is None:
+            if request_deadline is None:
                 raise
             self._await_renewal(error.retry, min(error.wait_until, deadline))
         # The prior readback is closed. Revalidate and sign the same committed

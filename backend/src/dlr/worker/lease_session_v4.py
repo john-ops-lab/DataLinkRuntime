@@ -9,14 +9,16 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sys
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -31,6 +33,7 @@ from dlr.common.worker_protocol_v4 import (
     validate_control_url,
 )
 from dlr.worker import proof_trust_v4, runtime_credential_v4
+from dlr.worker.claim_heartbeat_observation_v4 import _boottime_ns, current_claim_heartbeat
 from dlr.worker.client import _open_v4
 from dlr.worker.lease_clock_v4 import lease_clock, local_lease_deadline
 
@@ -40,6 +43,24 @@ logger = logging.getLogger("dlr.worker.v4.lease")
 
 class WorkerLeaseError(Exception):
     """A redacted, locally unavailable instance lease."""
+
+    def __init__(self, message: str, *, status: int | None = None, unknown: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.unknown = unknown
+
+    @property
+    def transient(self) -> bool:
+        return self.unknown or (self.status is not None and 500 <= self.status <= 599)
+
+
+def _scheduler_now() -> float | None:
+    # The optional scheduling credit must never invalidate a healthy lease.
+    with suppress(Exception):
+        now = monotonic()
+        if math.isfinite(now) and now >= 0:
+            return now
+    return None
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -185,6 +206,7 @@ class WorkerLeaseSession:
         self._timeout = timeout_seconds
         self._clock = clock
         self._lock = threading.Lock()
+        self._renewal_lock = threading.RLock()
         self._lost = threading.Event()
         self._state = "new"
         self._last_clock: float | None = None
@@ -194,6 +216,7 @@ class WorkerLeaseSession:
         self._proof: str | None = None
         self._claims: UntrustedLeaseProof | None = None
         self._observation: tuple[int, float, float] | None = None
+        self._last_claim_heartbeat_start: float | None = None
         # One conservative offset interval per elapsed-clock second. This
         # retains every signed sample in a lease-sized rolling window without
         # growing with Claim or heartbeat frequency.
@@ -209,6 +232,7 @@ class WorkerLeaseSession:
         self._proof = None
         self._claims = None
         self._observation = None
+        self._last_claim_heartbeat_start = None
         self._clock_samples.clear()
         self._clock_sample_latest = None
         self._credential = ""
@@ -255,8 +279,14 @@ class WorkerLeaseSession:
                     raise
                 raise WorkerLeaseError("proof session unavailable") from None
         now = self._now()
-        if self._lost.is_set() or now >= deadline:
+        # A nested Claim, Attempt or transport may have an earlier cutoff
+        # than the currently installed instance proof.
+        if self._state == "active" and now >= self._active_deadline():
             self._die()
+            raise WorkerLeaseError("proof session unavailable")
+        if self._lost.is_set() or now >= deadline:
+            if self._state != "active":
+                self._die()
             raise WorkerLeaseError("proof session unavailable")
         return now
 
@@ -300,6 +330,7 @@ class WorkerLeaseSession:
             or (finished <= previous_started and observed_us > previous_us)
         ):
             logger.warning("fixed Worker clock observation unavailable: reason=request_order")
+            self._die()
             raise WorkerLeaseError("proof session unavailable")
         uncertainty_us = (
             math.ceil(
@@ -324,6 +355,7 @@ class WorkerLeaseSession:
                 database_us - most_us,
                 database_us - least_us,
             )
+            self._die()
             raise WorkerLeaseError("proof session unavailable")
         self._remember_observation_clock(observed_us, started, finished)
 
@@ -416,19 +448,21 @@ class WorkerLeaseSession:
         try:
             with self._open(request, timeout=min(timeout, deadline - now)) as response:
                 raw: bytes = response.read(_RESPONSE_LIMIT + 1)
-                if (
-                    response.status != expected
-                    or len(raw) > _RESPONSE_LIMIT
-                    or any(event.is_set() for event in _cancellation_events)
+                if response.status != expected:
+                    raise WorkerLeaseError("proof session unavailable", status=response.status)
+                if len(raw) > _RESPONSE_LIMIT or any(
+                    event.is_set() for event in _cancellation_events
                 ):
                     raise ValueError
                 return raw
         except urllib.error.HTTPError as error:
             with suppress(Exception):
                 error.close()
-            raise WorkerLeaseError("proof session unavailable") from None
+            raise WorkerLeaseError("proof session unavailable", status=error.code) from None
+        except WorkerLeaseError:
+            raise
         except Exception:
-            raise WorkerLeaseError("proof session unavailable") from None
+            raise WorkerLeaseError("proof session unavailable", unknown=True) from None
 
     def _post(
         self,
@@ -463,6 +497,12 @@ class WorkerLeaseSession:
         instance_proof = headers.get("x-dlr-worker-lease-proof")
         attempt_proof = headers.get("x-dlr-worker-attempt-proof")
         claim_proposal = headers.get("x-dlr-claim-proposal")
+        confirm_until_text = headers.get("x-dlr-claim-confirm-until-ns")
+        confirm_until_ns = None
+        if confirm_until_text is not None:
+            if re.fullmatch(r"[1-9][0-9]{18}", confirm_until_text) is None:
+                raise WorkerLeaseError("proof session unavailable")
+            confirm_until_ns = int(confirm_until_text)
         try:
             if (
                 request.get_method() != "POST"
@@ -494,11 +534,22 @@ class WorkerLeaseSession:
             _absolute_deadline=math.nextafter(transport_start + timeout, -math.inf),
             _cancellation_events=(self._lost, *_cancellation_events),
             _claim_proposal=claim_proposal,
+            _claim_confirm_until_ns=confirm_until_ns,
+            _claim_request_id=headers.get("x-dlr-claim-request-id"),
         )
+        if result.state != "response":
+            logger.warning(
+                "fixed Worker proof transport unavailable: state=%s status=%s",
+                result.state,
+                result.status,
+            )
         if result.state == "io_unknown":
             self._die()
+            raise WorkerLeaseError("proof session unavailable", unknown=True)
+        if result.state == "unknown":
+            raise WorkerLeaseError("proof session unavailable", unknown=True)
         if result.state != "response" or result.status != expected:
-            raise WorkerLeaseError("proof session unavailable")
+            raise WorkerLeaseError("proof session unavailable", status=result.status)
         return result.body
 
     def _request(
@@ -630,77 +681,177 @@ class WorkerLeaseSession:
                     raise
                 raise WorkerLeaseError("proof session unavailable") from None
 
+    @contextmanager
+    def renewal_guard(self) -> Iterator[None]:
+        # A coupled renewal owns this lock across both exchanges and can
+        # enter it again when it calls heartbeat on the same thread.
+        with self._renewal_lock:
+            yield
+
     def heartbeat(
         self,
         observation: Mapping[str, Any] | None = None,
         *,
         stop: threading.Event | None = None,
-    ) -> None:
-        """A late or uncertain renewal permanently discards the proof."""
+        _claim_minimum_remaining: float | None = None,
+        _scheduled_tick: tuple[float, float] | None = None,
+    ) -> float | None:
+        """Renew within the original cutoff, or return a due tick covered by a Claim."""
         if stop is not None and not isinstance(stop, threading.Event):
             raise ValueError("invalid stop signal")
         if not self._same_process():
             raise WorkerLeaseError("proof session unavailable")
-        with self._lock:
-            try:
-                if stop is not None and stop.is_set():
-                    raise WorkerLeaseError("proof session unavailable")
-                deadline = self._active_deadline()
-                start = self._require_before(deadline)
-                old_proof, old = self._proof, self._claims
-                assert old_proof is not None and old is not None
-                payload = None
-                if observation is not None:
-                    raise WorkerLeaseError("capability observation unavailable")
-                raw = self._request(
-                    "heartbeat",
-                    proof=old_proof,
-                    expected=200,
-                    deadline=deadline,
-                    payload=payload,
-                    _cancellation_events=(stop,) if stop is not None else (),
-                )
-                request_finished = self._require_before(deadline)
-                body = self._body(raw, {"instance_proof"})
-                token = body["instance_proof"]
-                claims = self._validate_identity(
-                    verify_worker_proof_signature(token, self._verification_key)
-                )
-                if (
-                    not isinstance(token, str)
-                    or token == old_proof
-                    or claims.cluster_id != old.cluster_id
-                    or claims.authority_epoch != old.authority_epoch
-                    or claims.generation != old.generation
-                    or claims.revision != old.revision + 1
-                    or claims.candidate_id == old.candidate_id
-                    or claims.guard_us != old.nominal_us
-                    or claims.proof_before_us != min(old.nominal_us, old.guard_us)
-                    or claims.observed_us < old.observed_us
-                ):
-                    raise WorkerLeaseError("proof session unavailable")
-                self._check_observation_clock(claims.observed_us, start, request_finished)
-                assert self._nominal_deadline is not None
-                nominal_deadline = min(
-                    local_lease_deadline(start),
-                    _proof_deadline(start, claims.nominal_us, claims.observed_us),
-                )
-                guard_deadline = min(
-                    self._nominal_deadline,
-                    _proof_deadline(start, claims.guard_us, claims.observed_us),
-                )
-                self._require_before(min(deadline, nominal_deadline, guard_deadline))
-                self._proof, self._claims = token, claims
-                self._observation = (claims.observed_us, start, request_finished)
-                self._guard_deadline = guard_deadline
-                self._nominal_deadline = nominal_deadline
-                if stop is not None and stop.is_set():
-                    raise WorkerLeaseError("proof session unavailable")
-            except BaseException as error:
-                self._die()
-                if not isinstance(error, Exception):
-                    raise
-                raise WorkerLeaseError("proof session unavailable") from None
+        original_proof: str | None = None
+        deadline: float | None = None
+        trace = current_claim_heartbeat.get()
+        while True:
+            sample = trace.begin_exchange() if trace is not None else None
+            guard = self.renewal_guard()
+            with sample.timed_guard(guard) if sample is not None else guard, self._lock:
+                if sample is not None:
+                    sample.locked = _boottime_ns()
+                try:
+                    if stop is not None and stop.is_set():
+                        raise WorkerLeaseError("proof session unavailable")
+                    active_deadline = self._active_deadline()
+                    old_proof, old = self._proof, self._claims
+                    assert old_proof is not None and old is not None
+                    if sample is not None:
+                        sample.prior_revision = old.revision
+                    if original_proof is not None and old_proof != original_proof:
+                        # A concurrent heartbeat already installed a verified successor.
+                        self._require_before(active_deadline)
+                        return None
+                    deadline = (
+                        active_deadline if deadline is None else min(deadline, active_deadline)
+                    )
+                    # Sample the scheduler before the original lease-clock anchor.
+                    # Neither clock's absolute value is meaningful in the other domain.
+                    scheduler_now = (
+                        _scheduler_now()
+                        if original_proof is None
+                        and (_scheduled_tick is not None or _claim_minimum_remaining is not None)
+                        else None
+                    )
+                    start = self._require_before(deadline)
+                    if (
+                        _scheduled_tick is not None
+                        and scheduler_now is not None
+                        and observation is None
+                    ):
+                        previous_due, period = _scheduled_tick
+                        claim_start = self._last_claim_heartbeat_start
+                        if claim_start is not None and self._observation is not None:
+                            age = start - self._observation[1]
+                            covered_until = min(
+                                claim_start + period, scheduler_now + (period - age)
+                            )
+                            checked_scheduler = _scheduler_now()
+                            # Keep a complete transport budget past the covered tick.
+                            if (
+                                age >= 0
+                                and checked_scheduler is not None
+                                and claim_start <= scheduler_now <= checked_scheduler
+                                and covered_until > max(previous_due, checked_scheduler)
+                                and active_deadline - start > period + self._timeout
+                            ):
+                                if stop is not None and stop.is_set():
+                                    raise WorkerLeaseError("proof session unavailable")
+                                self._last_claim_heartbeat_start = None
+                                return covered_until
+                    # A competing periodic/coupled renewal can finish between a short
+                    # Claim check and acquiring this lock. Reuse its qualifying proof.
+                    if (
+                        original_proof is None
+                        and _claim_minimum_remaining is not None
+                        and active_deadline - start > _claim_minimum_remaining
+                    ):
+                        return None
+                    # Any attempted successor, including an uncertain/coupled one,
+                    # invalidates the previous tick credit before the request leaves.
+                    self._last_claim_heartbeat_start = None
+                    original_proof = old_proof
+                    payload = None
+                    if observation is not None:
+                        raise WorkerLeaseError("capability observation unavailable")
+                    if sample is not None:
+                        sample.sent = _boottime_ns()
+                    try:
+                        raw = self._request(
+                            "heartbeat",
+                            proof=old_proof,
+                            expected=200,
+                            deadline=deadline,
+                            payload=payload,
+                            _cancellation_events=(stop,) if stop is not None else (),
+                        )
+                    finally:
+                        if sample is not None:
+                            sample.returned = _boottime_ns()
+                    request_finished = self._require_before(deadline)
+                    body = self._body(raw, {"instance_proof"})
+                    token = body["instance_proof"]
+                    claims = self._validate_identity(
+                        verify_worker_proof_signature(token, self._verification_key)
+                    )
+                    if (
+                        not isinstance(token, str)
+                        or token == old_proof
+                        or claims.cluster_id != old.cluster_id
+                        or claims.authority_epoch != old.authority_epoch
+                        or claims.generation != old.generation
+                        or claims.revision != old.revision + 1
+                        or claims.candidate_id == old.candidate_id
+                        or claims.guard_us != old.nominal_us
+                        or claims.proof_before_us != min(old.nominal_us, old.guard_us)
+                        or claims.observed_us < old.observed_us
+                    ):
+                        raise WorkerLeaseError("proof session unavailable")
+                    self._check_observation_clock(claims.observed_us, start, request_finished)
+                    assert self._nominal_deadline is not None
+                    nominal_deadline = min(
+                        local_lease_deadline(start),
+                        _proof_deadline(start, claims.nominal_us, claims.observed_us),
+                    )
+                    predecessor = self._nominal_deadline
+                    signed_guard = _proof_deadline(start, claims.guard_us, claims.observed_us)
+                    guard_deadline = min(predecessor, signed_guard)
+                    checked = self._require_before(min(deadline, nominal_deadline, guard_deadline))
+                    self._proof, self._claims = token, claims
+                    self._observation = (claims.observed_us, start, request_finished)
+                    self._guard_deadline = guard_deadline
+                    self._nominal_deadline = nominal_deadline
+                    if stop is not None and stop.is_set():
+                        raise WorkerLeaseError("proof session unavailable")
+                    if _claim_minimum_remaining is not None:
+                        self._last_claim_heartbeat_start = scheduler_now
+                    if sample is not None:
+                        sample.installed = _boottime_ns()
+                        sample.installed_revision = claims.revision
+                        sample.candidate_age_us = claims.observed_us - (
+                            claims.nominal_us - INSTANCE_LEASE_SECONDS * 1_000_000
+                        )
+                    if trace is not None:
+                        with suppress(Exception):
+                            trace.observe_cutoffs(
+                                checked, nominal_deadline, predecessor, signed_guard
+                            )
+                    return None
+                except WorkerLeaseError as error:
+                    if not error.transient or deadline is None or self._lost.is_set():
+                        self._die()
+                        raise WorkerLeaseError("proof session unavailable") from None
+                    remaining = deadline - self._now()
+                    if remaining <= 0:
+                        self._die()
+                        raise WorkerLeaseError("proof session unavailable") from None
+                except BaseException as error:
+                    self._die()
+                    if not isinstance(error, Exception):
+                        raise
+                    raise WorkerLeaseError("proof session unavailable") from None
+            waiter = stop if stop is not None else self._lost
+            waiter.wait(min(1.5, remaining))
 
     def report_capacity(
         self, make_sample: Callable[[UUID, UUID, int], SignedCapacityObservation]
@@ -886,6 +1037,8 @@ class WorkerLeaseSession:
                 ):
                     raise WorkerLeaseError("proof session unavailable")
                 self._require_before(deadline)
+                if credential.credential_record_id != self._credential_record_id:
+                    self._last_claim_heartbeat_start = None
                 self._credential = credential.secret
                 self._credential_record_id = credential.credential_record_id
             except BaseException as error:
@@ -932,15 +1085,19 @@ class WorkerLeaseSession:
         if not self._same_process():
             raise WorkerLeaseError("proof session unavailable")
         with self._lock:
-            try:
-                deadline = self._active_deadline()
-                self._require_before(deadline)
-                return deadline
-            except BaseException as error:
-                self._die()
-                if not isinstance(error, Exception):
-                    raise
-                raise WorkerLeaseError("proof session unavailable") from None
+            return self._verified_deadline_locked()
+
+    def _verified_deadline_locked(self) -> float:
+        """The caller owns the proof lock. Preserve the scheduling read's fail-closed validation."""
+        try:
+            deadline = self._active_deadline()
+            self._require_before(deadline)
+            return deadline
+        except BaseException as error:
+            self._die()
+            if not isinstance(error, Exception):
+                raise
+            raise WorkerLeaseError("proof session unavailable") from None
 
     def close(self) -> None:
         """Forget this session without reporting physical cleanup."""

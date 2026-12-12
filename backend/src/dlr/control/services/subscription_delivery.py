@@ -242,6 +242,22 @@ def _quotas(session: Session, subscription_id: int) -> list[SubscriptionQuota]:
     return result
 
 
+def _history_quotas(
+    session: Session, subscription_id: int, *, needed: bool
+) -> list[SubscriptionQuota]:
+    """Preserve lazy initialization while leaving established idle counters unlocked."""
+    if not needed:
+        scopes = (f"sub:{subscription_id}", "global")
+        existing = session.scalar(
+            select(func.count())
+            .select_from(SubscriptionQuota)
+            .where(SubscriptionQuota.scope.in_(scopes))
+        )
+        if existing == len(scopes):
+            return []
+    return _quotas(session, subscription_id)
+
+
 def _limits(
     session: Session, activation: SubscriptionActivation, profile: "CapacityProfile | None" = None
 ) -> dict[str, int]:
@@ -1236,7 +1252,7 @@ def cleanup_history(session: Session, subscription_id: int) -> dict[str, int]:
         .limit(100)
         .with_for_update()
     ).all()
-    quotas = _quotas(session, sub.id)
+    quotas = _history_quotas(session, sub.id, needed=bool(eligible or standalone))
     for disposition in standalone:
         session.delete(disposition)
         for quota in quotas:

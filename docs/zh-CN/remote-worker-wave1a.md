@@ -111,6 +111,11 @@ REVOKE ALL ON worker_placement_cutover, worker_capacity_verifiers,
   execution_placement_actions FROM dlr_wave1a_runtime;
 GRANT SELECT ON worker_placement_cutover, worker_capacity_verifiers TO dlr_wave1a_runtime;
 GRANT SELECT, INSERT ON execution_placement_actions TO dlr_wave1a_runtime;
+-- 0097 及以后，运行角色可写响应状态和回收记录，消息和来源标识在插入时固定。
+REVOKE ALL ON claim_operations_v4 FROM PUBLIC, dlr_wave1a_runtime;
+GRANT SELECT, INSERT, DELETE, UPDATE (proposal_digest, response_ciphertext, wire_size,
+  prepare_until, state, attempt_id, retain_until, updated_at)
+  ON claim_operations_v4 TO dlr_wave1a_runtime;
 ```
 
 运行角色不能是数据库、schema、表或受保护函数的所有者，不能继承管理员权限、创建 schema 或改变触发器。迁移账号仅供部署操作使用；`DLR_WORKER_V4_DATABASE_ADMIN_ROLES` 明确列出可信管理员角色，初始化完毕后退出管理员数据库连接。签发和运行围栏会拒绝其他可连接的旧登录角色、旧会话及 prepared transaction；不能通过缩小查询或放宽权限绕过。
@@ -270,6 +275,19 @@ W1-E 使用固定 `dlr-worker-maintenance-v2` 容器，每个认证范围最多�
 ### 版本配对与回退
 
 W1-D 使用现有 v4 开关与迁移链，不改变固定 React/Ant Design 基线。部署匹配 Web/Control；新 Web 遇到旧 Control 缺少完整观察 schema/回执接口时只读展示有限事实，提示管理版本需匹配并禁用新操作，不以旧 POST 200 替代独立读回。旧 Web 可继续原列表功能。停用新 Web 不回滚已提交维护意愿；若回退到没有旧 drain 版本围栏的 Control，应先停止管理写入并保留未决 tuple/审计，使用匹配版本向前修复，不能重置版本或覆盖旧数据库。
+
+## 固定 Worker 的 Claim 时间预算
+
+Worker 使用已经扣除时钟安全余量的实例证明截止。领取前优先留出 20 秒，其中暂定
+请求（Prepare）最多用 5 秒，后续环节保留 15 秒。第一次续租仍可能受旧证明截止
+约束。两次刷新后如只剩 18.5 秒，暂定请求最多用 3.5 秒。接收预留完成后在同一把
+证明锁内重算，子进程启动和往返共用这段时间。余量不超过 15 秒时不发送请求，最多
+刷新三次。迟到的提案不能进入 journal。后续步骤仍受原始租约和各自截止约束。
+
+辅助进程准备前和首次放行业务前共用两次提前续租机会。第二次检查不能重置次数。
+短租约达到次数上限后，放行仍要校验实例和 Attempt 的当前证明、强停状态和原执行截止。
+正常运行期间的看门狗续租独立计算。Control 端的结果预热进程空闲满 5 秒即退出，已接收
+的结果请求另受 10 秒请求预算和原有更早截止约束。
 
 ## 有界双固定 Worker（W1-E）
 
@@ -497,6 +515,11 @@ Control在其finalize入场前冻结同一slot/child的单调时钟准备截止�
 重算 5 秒或按四个文件累加 20 秒。Agent 不读取或哈希业务文件正文。Control child
 先验证已打开对象，Worker child 独立核对 size/hash；完整集合及 manifest 校验并同步后
 发布 input（文件 0444、目录 0555），manifest 最后发布，业务启动门保持关闭直至成功。
+Worker 首次 finalize 以 `X-DLR-Claim-Confirm-Until-Ns` 固定本次 Confirm 的 UNIX realtime
+纳秒截止，后续重试和跨 Control 接管沿用同一值，不因切换节点重新起算五秒。Control 在首次
+持久化该截止前复核本次 Worker proof、Control fence、部署权威、本地单调截止及数据库剩余
+时间；拒绝或过期必须回滚，不能留下截止记录。提交是截止持久化的接受点，提交后不再以
+权威变化把已落库截止改判为请求拒绝。
 原 staging 与 Sandbox 副本并存计入预算。权限只是防误写，同 UID 并非强只读隔离；
 业务仅得到独立副本，不能改变 Control 原件或冻结快照。
 

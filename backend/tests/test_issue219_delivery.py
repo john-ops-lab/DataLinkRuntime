@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from dlr.common.config import settings
 from dlr.control.models import (
@@ -896,4 +896,39 @@ def test_standalone_disposition_budget_and_thirty_day_gc(world, session_factory)
         session.commit()
         assert session.scalar(select(func.count()).select_from(DeliveryDisposition)) == 0
         assert session.get(SubscriptionQuota, "global").dedupe_count == 1
+        assert service.audit_quota(session, world["sub"])["differences"] == {}
+
+
+@pytest.mark.parametrize("present", [None, "local", "global"])
+def test_idle_history_initializes_missing_quota_scopes(world, session_factory, present):
+    local = f"sub:{world['sub']}"
+    existing = local if present == "local" else present
+    with session_factory.begin() as session:
+        if existing:
+            session.add(SubscriptionQuota(scope=existing, rate_count=5))
+        session.flush()
+        assert service.cleanup_history(session, world["sub"]) == {
+            "payloads_expired": 0,
+            "metadata_deleted": 0,
+        }
+    with session_factory() as session:
+        assert {q.scope: q.rate_count for q in session.scalars(select(SubscriptionQuota))} == {
+            local: 5 if existing == local else 0,
+            "global": 5 if existing == "global" else 0,
+        }
+
+
+def test_idle_history_does_not_wait_for_busy_quota(world, session_factory):
+    with session_factory.begin() as session:
+        receipt = receive(session, world)
+        receipt_id = receipt.id
+    with session_factory.begin() as concurrent, session_factory.begin() as sweeper:
+        concurrent.get(SubscriptionQuota, "global", with_for_update=True)
+        sweeper.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        assert service.cleanup_history(sweeper, world["sub"]) == {
+            "payloads_expired": 0,
+            "metadata_deleted": 0,
+        }
+    with session_factory() as session:
+        assert session.get(EventReceipt, receipt_id).state == "pending"
         assert service.audit_quota(session, world["sub"])["differences"] == {}

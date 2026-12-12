@@ -46,6 +46,7 @@ class ClaimPeer:
         instance: str,
         generation: int,
         instance_proof: str,
+        confirm_until_ns: int,
     ) -> str:
         if not self._permits.acquire(blocking=False):
             raise ClaimPeerUnavailable("Control Claim peer busy")
@@ -64,6 +65,7 @@ class ClaimPeer:
                     "X-DLR-Worker-Generation": str(generation),
                     "X-DLR-Worker-Lease-Proof": instance_proof,
                     "X-DLR-Claim-Proposal": proposal,
+                    "X-DLR-Claim-Confirm-Until-Ns": str(confirm_until_ns),
                     "X-DLR-Claim-Forwarded": "1",
                     "Connection": "close",
                 },

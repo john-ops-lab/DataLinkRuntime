@@ -28,6 +28,8 @@ A 和 B 在预检时同时在线。每轮读取对端的新挑战、确认原子
 
 从 W3 第二批 `1fc2ca9483a32d607a27cc9942a1a92a29ba68d3` 的 `0095_issue129_takeover` 以原数据库 owner 执行受控停机升级到 `0096_issue129_shared_storage`。按[镜像转换流程](control-ha-takeover.md)验证备份和实际进程停止，保留身份、权限和转换链。在前一转换已使用的参数后追加 `--takeover-source` 和 `--takeover-intent`，用 `check`、`apply`、`observe` 确认当前版本已提交。
 
+W4 17.2 从 17.1 的 `134a16a42cb4afb60d3f5863b97a4f68b5501381`、`0096_issue129_shared_storage` 升到 `0097_issue129_claim_operations`。已登记的部署继续在原逻辑库执行镜像转换。先按上述流程保留私有备份、确认写入方已停止并排空责任。用目标镜像运行 `python -m dlr.control.control_identity_init_v4 check`，依次换为 `apply` 和 `observe`，每次用 `--source`、`--target` 和 `--intent` 指定本段的私有文件。有历史回执时，按由近到远的顺序传入原声明和原意图。最长链的第十二对参数是 `--shared-storage-source` 和 `--shared-storage-intent`。新登记且无历史回执的 0096 库只需本段文件。独立读回 `committed_current` 后再恢复服务。同一数据库事务更新版本、原集群的镜像权威、运行角色权限并追加一条回执。已登记 0097 权威或留有 Claim 恢复记录的库会拒绝降级。
+
 迁移时保持运行角色 NOLOGIN，确认两节点的写者、读者和 GC 已停止，源挂载保留。对 Managed Files 和内置材料分别选择已完成预检的目标。
 
 ```shell
@@ -41,6 +43,10 @@ python -m dlr.control.storage_migration "$PURPOSE" "$MOUNT" "$NAMESPACE_ID" --ob
 迁移不会改写原 Artifact、Binding、Lease、Dead-letter Hold、内置依赖快照或上传预留。首次切换前可以使用原后端恢复。已接受新写入后，从当前权威挂载向另一个独立、已验证的目标反向迁移，并把 `--expected-generation` 设为读回的当前值。原先的副本必须对账，存在冲突的目标不能成为权威。
 
 ## 处理活动责任
+
+Claim 的加密恢复记录同时引用原 Execution 和已提交的 Attempt。保留期限由数据库时间判断。业务终态、Admission、Outbox 与 Worker 物理清理均结清后，后台保留任务分批回收已到期的记录。永久删除 Adapter 时，原 Worker 的清理回执、Claim 保留期限和原有的删除条件都满足后才会完成。
+
+首次 Confirm 在提交截止记录前完成 Worker proof、Control fence 与剩余时间复核，拒绝不留下新截止。Worker 首次请求携带的 realtime 截止在重试和 A→B 接管时保持不变，提交是接受点。HA 的 result stage 只在原子进程确认回收后返回 proof；finalize 使用另一个有界子进程，并继续受原 intent、proof 和请求截止约束。单 Control 保留原串行复用路径。result 预热仅按需启动，空闲五秒后回收，不因 HA 启动而常驻。
 
 Worker 下载在接收节点重新校验身份、Attempt、Claim 与冻结内容。同一 Attempt 对每个冻结文件的下载资格只授予一次，同一时间至多一条活动流。流持有读锁到实际 fd 关闭，再由接收节点记录关闭。Managed Files 删除和内置材料结账在物理操作成功后完成。内置上传取消先撤销发布许可，写者仍持锁时继续保留预留。切换时不要删除或替换锁文件来解除忙状态。
 

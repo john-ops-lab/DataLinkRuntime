@@ -314,3 +314,60 @@ def test_credentials_store_digest_only_and_prevent_lossy_downgrade(
     with upgrade_database.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == CURRENT
         assert connection.scalar(text("SELECT count(*) FROM worker_credentials")) == 1
+
+
+def test_claim_operation_downgrade_requires_empty_recovery_ledger(upgrade_database: Engine):  # noqa: F811
+    config = migration_config(upgrade_database)
+    command.upgrade(config, "head")
+    with upgrade_database.begin() as connection:
+        adapter = connection.scalar(
+            text(
+                "INSERT INTO adapters (name,language,adapter_type,run_mode) "
+                "VALUES ('claim-downgrade','python','task','manual') RETURNING id"
+            )
+        )
+        version = connection.scalar(
+            text(
+                "INSERT INTO adapter_versions (adapter_id,seq,code) "
+                "VALUES (:adapter,1,'pass') RETURNING id"
+            ),
+            {"adapter": adapter},
+        )
+        execution = connection.scalar(
+            text(
+                "INSERT INTO executions (adapter_id,version_id,trigger,status,input,"
+                "input_source_type,input_config_revision,input_snapshot) "
+                "VALUES (:adapter,:version,'manual','queued','{}','json',1,'{}') RETURNING id"
+            ),
+            {"adapter": adapter, "version": version},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO claim_operations_v4 (worker_id,worker_instance_id,"
+                "worker_instance_generation,message_id,execution_id,dispatch_generation,"
+                "proposal_digest,request_digest,response_ciphertext,state,prepare_until,wire_size,"
+                "retain_until) "
+                "VALUES (1,:instance,1,:message,:execution,1,:proposal,:request,'encrypted',"
+                "'prepared',now() + interval '5 seconds',1,now() + interval '7 days')"
+            ),
+            {
+                "instance": uuid.uuid4(),
+                "message": uuid.uuid4(),
+                "execution": execution,
+                "proposal": "a" * 64,
+                "request": "b" * 64,
+            },
+        )
+    with pytest.raises(DatabaseError, match="Claim operation recovery records or references"):
+        command.downgrade(config, "0096_issue129_shared_storage")
+    with upgrade_database.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION
+        assert connection.scalar(text("SELECT count(*) FROM claim_operations_v4")) == 1
+    with upgrade_database.begin() as connection:
+        connection.execute(text("DELETE FROM claim_operations_v4"))
+    command.downgrade(config, "0096_issue129_shared_storage")
+    with upgrade_database.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version"))
+            == "0096_issue129_shared_storage"
+        )

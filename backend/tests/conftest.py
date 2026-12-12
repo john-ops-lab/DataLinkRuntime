@@ -132,7 +132,7 @@ def _truncate(engine: Engine) -> None:
                 "worker_cache_management_children, worker_cache_snapshot_items, "
                 "worker_cache_snapshots, "
                 "worker_cache_management_operations, workers, worker_cache_operations, "
-                "worker_cache_guards, executions, "
+                "worker_cache_guards, claim_operations_v4, executions, "
                 "execution_input_artifact_leases, "
                 "execution_credential_binding_snapshots, "
                 "execution_outbox, execution_attempts, adapter_execution_slots, "

@@ -40,6 +40,19 @@ def _cleanup(
         )
     now = database_now(session)
     cutoff = now - timedelta(days=30)
+    # Reclaiming a skipped prefix or a nonempty manifest needs an old terminal
+    # Receipt. The negative probe also avoids locking global quota for fresh batches.
+    if not permanent and not session.scalar(
+        select(
+            exists().where(
+                EventReceipt.subscription_id == sub.id,
+                EventReceipt.state.in_(delivery_service.TERMINAL),
+                EventReceipt.terminal_at <= cutoff,
+            )
+        )
+    ):
+        delivery_service._history_quotas(session, sub.id, needed=False)
+        return empty
     member_budget = max(1, min(limit, 100))
     quotas = delivery_service._quotas(session, sub.id)
     result = empty

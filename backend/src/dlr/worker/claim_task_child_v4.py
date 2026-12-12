@@ -17,6 +17,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 import urllib.request
 from collections.abc import Iterable
 from contextlib import suppress
@@ -25,6 +26,19 @@ from typing import Any
 from uuid import UUID
 
 _MAX_FRAME = 65_536
+
+
+def _mark_stage(libc: Any, stage: bytes) -> None:
+    """Expose only a fixed stage and its boot-clock millisecond in Linux comm."""
+    if libc is None or len(stage) != 1 or stage not in b"irvohbp":
+        return
+    name = b"cq" + stage
+    with suppress(Exception):
+        tick = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000  # type: ignore[attr-defined, unused-ignore]
+        if 0 <= tick < 2**44:
+            name += b"." + format(tick, "x").encode("ascii")
+    with suppress(Exception):
+        libc.prctl(15, ctypes.c_char_p(name), 0, 0, 0)  # PR_SET_NAME, at most 15 bytes
 
 
 def _exact(channel: socket.socket, size: int) -> bytes:
@@ -346,15 +360,16 @@ def _stage_task(
         os.close(directory)
 
 
-def _prepare(channel: socket.socket) -> None:
+def _prepare(channel: socket.socket, libc: Any = None) -> None:
+    _mark_stage(libc, b"i")
     from dlr.common.dispatch_protocol import deserialize_dispatch_message
     from dlr.common.lease_proof_wire_v4 import verify_worker_proof_signature
     from dlr.common.worker_protocol_v4 import is_worker_credential, validate_control_url
-    from dlr.control.schemas.reliable_runtime import V4TaskPayload
-    from dlr.worker import task_fingerprint_v4
     from dlr.worker.client import _open_v4
 
+    _mark_stage(libc, b"r")
     value = _receive(channel)
+    _mark_stage(libc, b"v")
     expected = {
         "base_url",
         "worker_id",
@@ -428,7 +443,9 @@ def _prepare(channel: socket.socket) -> None:
             "X-DLR-Worker-Claim-Wire-Bytes": str(wire_budget),
         },
     )
+    _mark_stage(libc, b"o")
     with _open_v4(request, timeout=float(timeout)) as response:
+        _mark_stage(libc, b"h")
         lengths = response.headers.get_all("Content-Length", [])
         proposals = response.headers.get_all("X-DLR-Claim-Proposal", [])
         encodings = response.headers.get_all("Content-Encoding", [])
@@ -455,6 +472,7 @@ def _prepare(channel: socket.socket) -> None:
             buffer.write(part)
         if response.read(1):
             raise ValueError("Claim response unavailable")
+    _mark_stage(libc, b"b")
     document = json.loads(
         buffer.getvalue(), object_pairs_hook=_pairs, parse_constant=_invalid_constant
     )
@@ -485,6 +503,7 @@ def _prepare(channel: socket.socket) -> None:
             or (decision not in {"DEFER", "PAUSE_CONSUMER"} and retry is not None)
         ):
             raise ValueError("Claim response unavailable")
+        _mark_stage(libc, b"p")
         _send(
             channel,
             {
@@ -503,6 +522,8 @@ def _prepare(channel: socket.socket) -> None:
         or document["retry_after_seconds"] is not None
     ):
         raise ValueError("Claim response unavailable")
+    from dlr.control.schemas.reliable_runtime import V4TaskPayload
+
     task = V4TaskPayload.model_validate(document["payload"])
     if (
         type(document["attempt_id"]) is not int
@@ -549,6 +570,7 @@ def _prepare(channel: socket.socket) -> None:
         or (task.language in COMPILED_LANGUAGES and (task.secrets or task.credential_bindings))
         or ((task.secrets or task.credential_bindings) and not value["business_credentials"])
     ):
+        _mark_stage(libc, b"p")
         _send(
             channel,
             {
@@ -566,10 +588,13 @@ def _prepare(channel: socket.socket) -> None:
         from dlr.common import managed_files_v4
 
         managed_files_v4.descriptors([item.model_dump(mode="json") for item in task.input_files])
+    from dlr.worker import task_fingerprint_v4
+
     task_fingerprint = task_fingerprint_v4.fingerprint(task, task.claim_token).hex()
     del buffer, document, request, value, credential, proof
     # The business snapshot remains here; the Agent receives only bounded
     # ownership, resource and token metadata needed to journal and confirm.
+    _mark_stage(libc, b"p")
     _send(
         channel,
         {
@@ -588,6 +613,7 @@ def _prepare(channel: socket.socket) -> None:
             "resource_profile": task.resource_profile.model_dump(mode="json"),
             "business_credentials": bool(task.credential_bindings),
             "managed_files": bool(task.input_files) or supported_wheel,
+            "json_input": task.input_source_type == "json",
         },
     )
     command = _receive(channel)
@@ -616,7 +642,7 @@ def main() -> int:
         _arm_deadline(deadline_ns)
         with socket.socket(fileno=fd) as channel:
             channel.sendall(b"R")
-            _prepare(channel)
+            _prepare(channel, libc)
         return 0
     except BaseException:
         # Never send exceptions, payloads, tokens or response bodies to logs.

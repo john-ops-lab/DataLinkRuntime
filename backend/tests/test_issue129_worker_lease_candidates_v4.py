@@ -384,6 +384,25 @@ def test_timely_successor_invalidates_old_proof_and_accepts_new(session_factory,
         _validate(session, worker_id, credential, instance, newer.token, other_key)
 
 
+def test_heartbeat_renewal_replay_returns_the_same_direct_successor(session_factory, authority):
+    worker_id, credential, instance, initial, proof = _initial(session_factory, authority)
+    with session_factory.begin() as session:
+        successor = _renew(session, worker_id, credential, instance, proof.token, authority)
+    with session_factory.begin() as session:
+        assert _renew(session, worker_id, credential, instance, proof.token, authority) == successor
+        assert session.get(WorkerLeaseCandidateV4, worker_id).revision == 2
+    newer = issue_committed_candidate_proof(
+        session_factory, expected=successor, credential=credential, authority=authority
+    )
+    with session_factory.begin() as session:
+        latest = _renew(session, worker_id, credential, instance, newer.token, authority)
+    with pytest.raises(LeaseCandidateError), session_factory.begin() as session:
+        _renew(session, worker_id, credential, instance, proof.token, authority)
+    with session_factory() as session:
+        candidate = session.get(WorkerLeaseCandidateV4, worker_id)
+        assert (candidate.revision, candidate.candidate_id) == (3, latest.candidate_id)
+
+
 @pytest.mark.parametrize("second_renewal", [False, True])
 def test_candidate_committing_after_previous_guard_cannot_be_proven(
     session_factory, authority, second_renewal
@@ -540,7 +559,9 @@ def test_competing_heartbeats_cannot_reuse_one_proof(session_factory, authority)
             future.result(timeout=10) for future in (pool.submit(compete), pool.submit(compete))
         ]
     winners = [value for value in results if value is not None]
-    assert len(winners) == 1 and winners[0].revision == 2
+    assert len(winners) == 2
+    assert {winner.revision for winner in winners} == {2}
+    assert len({winner.candidate_id for winner in winners}) == 1
     with session_factory.begin() as session:
         assert (
             session.get(WorkerLeaseCandidateV4, worker_id).candidate_id == winners[0].candidate_id

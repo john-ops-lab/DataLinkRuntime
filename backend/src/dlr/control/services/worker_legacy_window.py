@@ -3,7 +3,6 @@
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
-from fastapi import HTTPException
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session, SessionTransaction
 
@@ -101,6 +100,8 @@ def require_dispatch_target(session: Session, worker_id: int | None) -> None:
         return
     worker = session.get(Worker, worker_id)
     if worker is not None and worker.protocol_version == 3 and not target_allowed(session, worker):
+        from fastapi import HTTPException
+
         raise HTTPException(
             status_code=409,
             detail={

@@ -26,7 +26,7 @@ from dlr.control.services import claim_coordinator_v4 as module
 from dlr.control.services.claim_envelope_v4 import ClaimEnvelopeUnavailable
 
 _CHILD = """
-import ctypes,json,os,resource,signal,socket,struct,sys
+import ctypes,json,math,os,resource,signal,socket,struct,sys
 fd,parent_pid,_limit=map(int,sys.argv[1:])
 resource.setrlimit(resource.RLIMIT_AS,(_limit,_limit))
 libc=ctypes.CDLL(None)
@@ -48,15 +48,60 @@ with socket.socket(fileno=fd) as channel:
         request=frame(channel);send(channel,{'state':'ready'})
         read(channel,request['body_bytes'])
         if request['operation']=='stage':
+            assert isinstance(request['idle_until'],(int,float))
+            assert not isinstance(request['idle_until'],bool)
+            assert math.isfinite(request['idle_until'])
+            assert request['idle_until']>=request['control_deadline']
             send(channel,{'intent_id':'11111111-1111-4111-8111-111111111111',
                           'result_proof':'test-only-intent'})
+            if request['settings']['control_ha_slot'] is not None:
+                sys.exit(0)
         else:
+            assert 'idle_until' not in request
             send(channel,{'result_receipt':'test-only-receipt'});break
 """
 
+_CLAIM_CHILD = """
+import ctypes,json,os,resource,signal,socket,struct,sys,time
+fd,parent_pid,_limit=map(int,sys.argv[1:])
+resource.setrlimit(resource.RLIMIT_AS,(_limit,_limit))
+libc=ctypes.CDLL(None)
+assert libc.prctl(1,signal.SIGKILL,0,0,0)==0 and os.getppid()==parent_pid
+def read(channel,size):
+    value=bytearray()
+    while len(value)<size:
+        part=channel.recv(size-len(value))
+        if not part: raise EOFError
+        value.extend(part)
+    return bytes(value)
+def frame(channel):
+    return json.loads(read(channel,struct.unpack('!I',read(channel,4))[0]))
+def send(channel,value):
+    raw=json.dumps(value).encode();channel.sendall(struct.pack('!I',len(raw))+raw)
+with socket.socket(fileno=fd) as channel:
+    channel.sendall(b'R')
+    request=frame(channel)
+    assert request['settings']['worker_v4_control_slots']==2
+    assert request['settings']['control_ha_slot'] in {'a','b'}
+    send(channel,{'decision':'ACK_NOOP','size':1,'proposal_token':request['proposal_token'],
+                  'deadline':time.clock_gettime(time.CLOCK_BOOTTIME)+4.0})
+    channel.sendall(b'x')
+    channel.recv(1)
+"""
+
+_CLAIM_PRELOAD_CHILD = _CLAIM_CHILD.replace(
+    "    channel.sendall(b'R')\n",
+    "    end=time.clock_gettime(time.CLOCK_BOOTTIME)+5.0\n"
+    "    channel.sendall(b'R'+struct.pack('!d',end))\n"
+    "    assert read(channel,1)==b'T'\n"
+    "    channel.sendall(b'G')\n",
+)
+
 
 @contextmanager
-def _world(seconds=10, slots=None, real_resources=False):
+def _world(
+    seconds=10, slots=None, real_resources=False, stage_gate=False, result_idle_seconds=None
+):
     """A real IPC child with synthetic transaction frames, never a result proof."""
     with ExitStack() as stack:
         stack.enter_context(patch.object(module.settings, "worker_v4_control_slots", slots or 1))
@@ -64,6 +109,7 @@ def _world(seconds=10, slots=None, real_resources=False):
         coordinator = module._ClaimSlot() if slots is None else module.ClaimCoordinator()
         deadline = module._clock() + seconds
         authority = SimpleNamespace(
+            ha_slot="a",
             _sessions=sessionmaker(bind=engine),
             check_authority=Mock(),
             claim_child_identity=lambda: ("22222222-2222-4222-8222-222222222222", "test", deadline),
@@ -73,16 +119,35 @@ def _world(seconds=10, slots=None, real_resources=False):
         popen = subprocess.Popen
 
         def launch(command, **kwargs):
-            script = _CHILD
-            if command[1] == "-I":
+            if "dlr.control.services.claim_preload_v4" in command:
+                script = _CLAIM_PRELOAD_CHILD
+            elif "dlr.control.services.claim_child_v4" in command:
+                script = _CLAIM_CHILD
+            else:
+                script = _CHILD
+            result_child = script is _CHILD
+            if command[1] == "-I" and result_child:
+                idle_seconds = (
+                    "float('inf')"
+                    if module.math.isinf(module.IDLE_SECONDS)
+                    else repr(
+                        module.IDLE_SECONDS if result_idle_seconds is None else result_idle_seconds
+                    )
+                )
                 script = script.replace(
                     "    channel.sendall(b'R')",
                     "    import time\n"
                     "    assert not set(os.environ) - {'LC_CTYPE'}\n"
-                    f"    end=time.clock_gettime(time.CLOCK_BOOTTIME)+{module.IDLE_SECONDS!r}\n"
+                    f"    end=time.clock_gettime(time.CLOCK_BOOTTIME)+{idle_seconds}\n"
                     "    channel.sendall(b'R'+struct.pack('!d',end))\n"
                     "    assert read(channel,1)==b'T'\n"
                     "    channel.sendall(b'G')",
+                )
+            if result_child and stage_gate:
+                script = script.replace(
+                    "        if request['operation']=='stage':\n",
+                    "        if request['operation']=='stage':\n"
+                    "            assert read(channel,1)==b'G'\n",
                 )
             child = popen([sys.executable, "-I", "-S", "-c", script, *command[-3:]], **kwargs)
             children.append(child)
@@ -131,6 +196,536 @@ def _metadata(worker_id=1):
     }
 
 
+def test_result_renewal_replaces_only_the_expired_idle_child(monkeypatch):
+    # Exercise registry decisions independently of Linux pidfd and host timing.
+    launched = []
+    now = [10.0]
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module.settings, "worker_v4_control_slots", 2)
+    monkeypatch.setattr(module.settings, "control_ha_slot", "a")
+    monkeypatch.setattr(module, "_clock", lambda: now[0])
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: launched.append(thread.name))
+    pool = module.ClaimCoordinator()
+    authority = Mock()
+    pool.anticipate_claim(authority)
+    pool.anticipate_result(authority, observed=(1, 9, "credential", "initial"))
+    old, claim = pool._warm, pool._claim_warm
+    old.idle_until = now[0] + module.IDLE_SECONDS
+    for revision in ("renewal1", "renewal2"):
+        now[0] += 1
+        pool.anticipate_result(authority, observed=(1, 9, "credential", revision))
+    assert pool._warm is old and len(launched) == 2
+    assert old.idle_until == 10.0 + module.IDLE_SECONDS
+    # A Stage with an earlier revision cannot restore or consume the latest demand.
+    pool._anticipate_observed_result(
+        authority, {**_metadata(), "credential": "credential", "attempt_proof": "renewal1"}
+    )
+    assert pool._result_demand == (1, 9, module._demand_digest("credential", "renewal2"))
+    now[0] = old.idle_until
+    old.expired_idle = old.reaped = True
+    pool._warm_finished(old)
+    successor = pool._warm
+    assert successor is not None and successor is not old and successor.slot is old.slot
+    assert pool._claim_warm is claim and successor.slot is not claim.slot
+    assert launched == ["dlr-claim-preload", "dlr-result-preload", "dlr-result-preload"]
+    successor.expired_idle = successor.reaped = True
+    pool._warm_finished(successor)
+    assert pool._warm is None and len(launched) == 3
+
+
+@pytest.mark.parametrize(
+    "state", ["stale", "unreaped", "cancelled", "borrowed", "settled", "closed"]
+)
+def test_result_renewal_does_not_replace_unavailable_or_consumed_warm(monkeypatch, state):
+    now = [1.0]
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module.settings, "worker_v4_control_slots", 2)
+    monkeypatch.setattr(module.settings, "control_ha_slot", "a")
+    monkeypatch.setattr(module, "_clock", lambda: now[0])
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: None)
+    pool = module.ClaimCoordinator()
+    authority = Mock()
+    pool.anticipate_result(authority, observed=(1, 9, "credential", "initial"))
+    old = pool._warm
+    pool.anticipate_result(authority, observed=(1, 9, "credential", "successor"))
+    old.expired_idle = state != "cancelled"
+    old.reaped = state != "unreaped"
+    old.allocated = state == "borrowed"
+    if state == "stale":
+        now[0] += module.IDLE_SECONDS
+    elif state == "settled":
+        pool._result_demand = None
+    elif state == "closed":
+        pool._poisoned.set()
+    pool._warm_finished(old)
+    assert pool._warm is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child ownership")
+def test_verified_renewal_before_idle_expiry_reaps_then_starts_one_real_successor():
+    with (
+        _world(slots=2, result_idle_seconds=0.6) as (pool, authority, children),
+        patch.object(module.settings, "control_ha_slot", "a"),
+    ):
+        pool.anticipate_result(authority, observed=(1, 9, "credential", "initial"))
+        old = pool._warm
+        with old.condition:
+            assert old.condition.wait_for(lambda: old.transport is not None, 3)
+            original = old.transport.process
+            expires = old.idle_until
+        pool.anticipate_result(authority, observed=(1, 9, "credential", "renewed"))
+        assert old.idle_until == expires
+        assert old.finished.wait(3)
+        # finished denotes physical cleanup; registry publication immediately follows it.
+        end = time.monotonic() + 3
+        while pool._warm is old and time.monotonic() < end:
+            time.sleep(0.005)
+        successor = pool._warm
+        assert successor is not None and successor is not old
+        assert old.reaped and original.poll() is not None
+        with successor.condition:
+            assert successor.condition.wait_for(lambda: successor.transport is not None, 3)
+        assert successor.finished.wait(3)
+        end = time.monotonic() + 3
+        while pool._warm is successor and time.monotonic() < end:
+            time.sleep(0.005)
+        assert pool._warm is None and len(children) == 2
+        assert successor.reaped and all(child.poll() is not None for child in children)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("DLR_TEST_CLAIM_PROCESS") != "1",
+    reason="requires the bounded Linux deployment fixture",
+)
+def test_failed_result_preload_falls_back_within_original_request_deadline():
+    with (
+        _world(slots=2) as (coordinator, authority, children),
+        patch.object(module.settings, "control_ha_slot", "a"),
+    ):
+        warm = module._WarmChild(coordinator, coordinator._slots[0], kind="result")
+        warm.process = authority
+        coordinator._warm = warm
+
+        def fail():
+            time.sleep(0.2)
+            with warm.slot._lock:
+                warm.reaped = True
+            warm.finished.set()
+            with warm.condition:
+                warm.condition.notify_all()
+            coordinator._warm_finished(warm)
+
+        preloader = threading.Thread(target=fail, daemon=True)
+        preloader.start()
+        request_deadline = module._clock() + 10.0
+        entry = coordinator.begin_result(
+            authority,
+            metadata={**_metadata(), "operation": "finalize"},
+            body_bytes=2,
+            request_deadline=request_deadline,
+        )
+        assert module._clock() < request_deadline
+        preloader.join(3)
+        assert not preloader.is_alive()
+        assert warm.reaped and warm.finished.is_set()
+        assert entry.deadline <= request_deadline
+        assert len(children) == 1
+        coordinator.send_result(entry, b"{}")
+        assert coordinator.finish_result(entry) == {"result_receipt": "test-only-receipt"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_unready_result_preload_does_not_restart_cold_child_within_request_deadline():
+    with (
+        _world(slots=2) as (coordinator, authority, children),
+        patch.object(module.settings, "control_ha_slot", "a"),
+    ):
+        warm = module._WarmChild(coordinator, coordinator._slots[0], kind="result")
+        warm.process = authority
+        coordinator._warm = warm
+
+        def cleanup_after_cancel():
+            with warm.condition:
+                assert warm.condition.wait_for(lambda: warm.cancelled, 2)
+            with warm.slot._lock:
+                warm.reaped = True
+            warm.finished.set()
+            with warm.condition:
+                warm.condition.notify_all()
+            coordinator._warm_finished(warm)
+
+        preloader = threading.Thread(target=cleanup_after_cancel, daemon=True)
+        preloader.start()
+        request_deadline = module._clock() + 0.4
+        with pytest.raises(module.ClaimUnavailable):
+            coordinator.begin_result(
+                authority,
+                metadata={**_metadata(), "operation": "finalize"},
+                body_bytes=2,
+                request_deadline=request_deadline,
+            )
+        assert module._clock() >= request_deadline
+        assert module._clock() < request_deadline + 0.5
+        assert children == []
+        preloader.join(1)
+        assert not preloader.is_alive()
+        with warm.condition:
+            assert warm.reaped and warm.finished.is_set()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_result_request_deadline_caps_new_and_resumed_child():
+    with _world(slots=2) as (coordinator, authority, children):
+        stage_deadline = module._clock() + 0.4
+        entry = coordinator.begin_result(
+            authority, metadata=_metadata(), body_bytes=2, request_deadline=stage_deadline
+        )
+        assert entry.deadline <= stage_deadline
+        coordinator.send_result(entry, b"{}")
+        assert coordinator.finish_result(entry)["result_proof"] == "test-only-intent"
+        assert entry.retention_deadline == entry.lifetime_deadline
+        time.sleep(max(0.0, stage_deadline - module._clock()) + 0.05)
+
+        metadata = {**entry.pending_finalize, "receipt_nonce": str(uuid4())}
+        finalize_deadline = module._clock() + 0.3
+        resumed = coordinator.begin_result(
+            authority, metadata=metadata, body_bytes=2, request_deadline=finalize_deadline
+        )
+        assert resumed is entry
+        assert resumed.deadline <= finalize_deadline
+        assert resumed.deadline > stage_deadline
+        coordinator.send_result(resumed, b"{}")
+        assert coordinator.finish_result(resumed) == {"result_receipt": "test-only-receipt"}
+        assert len(children) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_result_retention_deadline_still_caps_finalize():
+    with _world(slots=2) as (coordinator, authority, children):
+        entry = coordinator.begin_result(
+            authority,
+            metadata=_metadata(),
+            body_bytes=2,
+            request_deadline=module._clock() + 0.4,
+        )
+        coordinator.send_result(entry, b"{}")
+        coordinator.finish_result(entry)
+        entry.retention_deadline = module._clock() - 1
+        metadata = {**entry.pending_finalize, "receipt_nonce": str(uuid4())}
+        with pytest.raises(module.ClaimUnavailable):
+            coordinator.begin_result(
+                authority, metadata=metadata, body_bytes=2, request_deadline=module._clock() + 1
+            )
+        assert entry.closed
+        children[0].wait(timeout=3)
+        assert children[0].poll() is not None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_ha_result_preload_has_bounded_ttl_and_stage_finalize_use_independent_children():
+    assert module.IDLE_SECONDS == 5.0
+    assert module.V4_RESULT_REQUEST_SECONDS == 10.0
+    with (
+        _world(slots=2) as (coordinator, authority, children),
+        patch.object(module.settings, "control_ha_slot", "a"),
+    ):
+        coordinator.anticipate_result(authority)
+        warm = coordinator._warm
+        assert warm is not None
+        with warm.condition:
+            assert warm.condition.wait_for(lambda: warm.transport is not None, 3)
+            original = warm.transport.process
+        assert warm.idle_until <= module._clock() + 5.0
+        assert not warm.finished.wait(0.05)
+
+        stage_deadline = module._clock() + 1.0
+        metadata = _metadata()
+        coordinator.anticipate_result(
+            authority,
+            observed=(
+                metadata["worker_id"],
+                metadata["attempt_id"],
+                metadata["credential"],
+                metadata["attempt_proof"],
+            ),
+        )
+        entry = coordinator.begin_result(
+            authority, metadata=metadata, body_bytes=2, request_deadline=stage_deadline
+        )
+        assert entry.process is original
+        coordinator.send_result(entry, b"{}")
+        response = coordinator.finish_result(entry)
+        assert response["result_proof"] == "test-only-intent"
+        assert entry.closed
+        children[0].wait(timeout=3)
+        assert original.poll() is not None
+        assert entry.pending_finalize is None
+        spare = coordinator._warm
+        assert spare is not None and spare is not warm
+
+        metadata = {
+            **entry.metadata,
+            "operation": "finalize",
+            "intent_id": response["intent_id"],
+            "result_proof": response["result_proof"],
+            "receipt_nonce": str(uuid4()),
+        }
+        finalize_deadline = module._clock() + 0.5
+        resumed = coordinator.begin_result(
+            authority, metadata=metadata, body_bytes=2, request_deadline=finalize_deadline
+        )
+        assert resumed is not entry
+        assert resumed.process is not original
+        assert resumed.deadline <= finalize_deadline
+        coordinator.send_result(resumed, b"{}")
+        assert coordinator.finish_result(resumed) == {"result_receipt": "test-only-receipt"}
+        assert resumed.closed
+        assert len(children) == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_ha_cold_stage_prepares_independent_finalize_child_before_stage_response():
+    from dlr.control.api import worker_attempt_authority_v4 as api
+
+    with (
+        _world(slots=2, stage_gate=True) as (coordinator, authority, children),
+        patch.object(module.settings, "control_ha_slot", "a"),
+    ):
+        assert children == []
+        metadata = _metadata()
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(claim_coordinator_v4=coordinator))
+        )
+        authority.worker_fence = Mock()
+        authority.worker_proof_authority = Mock()
+        authority.observe_attempt_candidate = Mock(return_value="test-only-attempt")
+        with (
+            coordinator._borrow(1, existing=False),
+            coordinator._borrow(2, existing=False),
+            patch.object(api, "_process", return_value=authority),
+            patch.object(
+                api, "_proved_identity", return_value=("test-only", uuid4(), 1, "instance")
+            ),
+            patch.object(api, "_one_header", return_value="previous-proof"),
+            patch.object(api.candidates, "stage_attempt_renewal"),
+        ):
+            response = api._renew(request, Mock(), 1, 9, Mock())
+            assert json.loads(response.body) == {"attempt_proof": "test-only-attempt"}
+            assert coordinator._warm is None
+        stage_deadline = module._clock() + 5.0
+        entry = coordinator.begin_result(
+            authority,
+            metadata=metadata,
+            body_bytes=2,
+            request_deadline=stage_deadline,
+        )
+        warm = coordinator._warm
+        assert warm is not None
+        with warm.condition:
+            assert warm.condition.wait_for(lambda: warm.transport is not None, 3)
+            spare = warm.transport.process
+        assert spare is not entry.process
+        assert entry.deadline <= stage_deadline
+        assert entry.deadline <= entry.lifetime_deadline
+
+        coordinator.send_result(entry, b"{}")
+        reply_waiting = threading.Event()
+        read_frame = module._read_frame
+
+        def wait_for_stage_reply(channel):
+            if channel is entry.channel:
+                reply_waiting.set()
+            return read_frame(channel)
+
+        with (
+            patch.object(module, "_read_frame", side_effect=wait_for_stage_reply),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            pending = executor.submit(coordinator.finish_result, entry)
+            try:
+                assert reply_waiting.wait(3)
+                with warm.condition:
+                    assert warm.condition.wait_for(lambda: warm.transport is not None, 3)
+                    assert warm.transport.process is spare
+            finally:
+                entry.channel.sendall(b"G")
+            response = pending.result(timeout=3)
+        assert response["result_proof"] == "test-only-intent"
+        assert entry.closed
+        entry.process.wait(timeout=3)
+        assert entry.process.poll() is not None
+        assert entry.pending_finalize is None
+
+        metadata = {
+            **entry.metadata,
+            "operation": "finalize",
+            "intent_id": response["intent_id"],
+            "result_proof": response["result_proof"],
+            "receipt_nonce": str(uuid4()),
+        }
+        finalize_deadline = module._clock() + 0.5
+        resumed = coordinator.begin_result(
+            authority, metadata=metadata, body_bytes=2, request_deadline=finalize_deadline
+        )
+        assert resumed is not entry
+        assert resumed.process is spare
+        assert resumed.deadline <= finalize_deadline
+        coordinator.send_result(resumed, b"{}")
+        assert coordinator.finish_result(resumed) == {"result_receipt": "test-only-receipt"}
+        assert len(children) == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_ha_long_stage_replaces_expired_finalize_spare_before_response():
+    with (
+        _world(slots=2, stage_gate=True, result_idle_seconds=1.5) as (
+            coordinator,
+            authority,
+            children,
+        ),
+        patch.object(module.settings, "control_ha_slot", "a"),
+    ):
+        metadata = _metadata()
+        observed = (
+            metadata["worker_id"],
+            metadata["attempt_id"],
+            metadata["credential"],
+            metadata["attempt_proof"],
+        )
+        coordinator.anticipate_claim(authority)
+        coordinator.anticipate_result(authority, observed=observed)
+        original = coordinator._warm
+        claim = coordinator._claim_warm
+        assert original is not None and claim is not None
+        for warm in (original, claim):
+            with warm.condition:
+                assert warm.condition.wait_for(lambda item=warm: item.transport is not None, 3)
+        original_process = original.transport.process
+
+        entry = coordinator.begin_result(
+            authority,
+            metadata=metadata,
+            body_bytes=2,
+            request_deadline=module._clock() + 3.0,
+        )
+        assert entry.process is original_process
+        assert claim.finished.wait(3) and claim.reaped
+        first_spare = coordinator._warm
+        assert first_spare is not None and first_spare is not original
+        with first_spare.condition:
+            assert first_spare.condition.wait_for(lambda: first_spare.transport is not None, 3)
+        first_process = first_spare.transport.process
+
+        coordinator.send_result(entry, b"{}")
+        reply_waiting = threading.Event()
+        read_frame = module._read_frame
+
+        def wait_for_stage_reply(channel):
+            if channel is entry.channel:
+                reply_waiting.set()
+            return read_frame(channel)
+
+        with (
+            patch.object(module, "_read_frame", side_effect=wait_for_stage_reply),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            pending = executor.submit(coordinator.finish_result, entry)
+            try:
+                assert reply_waiting.wait(3)
+                assert first_spare.finished.wait(3) and first_spare.reaped
+                replacement = coordinator._warm
+                assert replacement is not None and replacement is not first_spare
+                with replacement.condition:
+                    assert replacement.condition.wait_for(lambda: replacement.transport, 3)
+                    spare_process = replacement.transport.process
+                assert spare_process is not first_process
+            finally:
+                entry.channel.sendall(b"G")
+            response = pending.result(timeout=3)
+        assert response["result_proof"] == "test-only-intent"
+        assert entry.closed and entry.process.poll() is not None
+        assert coordinator._warm is replacement
+
+        metadata = {
+            **entry.metadata,
+            "operation": "finalize",
+            "intent_id": response["intent_id"],
+            "result_proof": response["result_proof"],
+            "receipt_nonce": str(uuid4()),
+        }
+        resumed = coordinator.begin_result(
+            authority,
+            metadata=metadata,
+            body_bytes=2,
+            request_deadline=module._clock() + 1.0,
+        )
+        assert resumed is not entry and resumed.process is spare_process
+        coordinator.send_result(resumed, b"{}")
+        assert coordinator.finish_result(resumed) == {"result_receipt": "test-only-receipt"}
+        assert len(children) == 4
+        assert all(child.poll() is not None for child in children[:3])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_result_preload_is_reaped_after_idle_ttl_without_request():
+    with (
+        _world(slots=2) as (coordinator, authority, children),
+        patch.object(module.settings, "control_ha_slot", "a"),
+        patch.object(module, "IDLE_SECONDS", 0.05),
+    ):
+        coordinator.anticipate_result(authority)
+        warm = coordinator._warm
+        assert warm is not None
+        assert warm.finished.wait(3)
+        assert warm.reaped
+        assert len(children) == 1
+        assert children[0].poll() is not None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child primitives")
+def test_expired_result_request_deadline_does_not_spawn_child():
+    with _world(slots=2) as (coordinator, authority, children):
+        with pytest.raises(module.ClaimUnavailable):
+            coordinator.begin_result(
+                authority,
+                metadata=_metadata(),
+                body_bytes=2,
+                request_deadline=module._clock() - 1,
+            )
+        assert children == []
+
+
+@pytest.mark.parametrize("value", ["1", "5000000", "10000000"])
+def test_result_timeout_header_accepts_only_bounded_positive_values(value):
+    from starlette.requests import Request
+
+    from dlr.control.api.worker_result_v4 import _result_timeout_us
+
+    request = Request({"type": "http", "headers": [(b"x-dlr-result-timeout-us", value.encode())]})
+    assert _result_timeout_us(request) == int(value)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], ["0"], ["-1"], ["1.5"], ["10000001"], ["100000000"], ["1", "2"]],
+)
+def test_result_timeout_header_rejects_missing_duplicate_or_invalid_values(values):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from dlr.control.api.worker_result_v4 import _result_timeout_us
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-dlr-result-timeout-us", value.encode()) for value in values],
+        }
+    )
+    with pytest.raises(HTTPException) as caught:
+        _result_timeout_us(request)
+    assert caught.value.status_code == 422
+
+
 def _stage(coordinator, authority):
     entry = coordinator.begin_result(authority, metadata=_metadata(), body_bytes=2)
     coordinator.send_result(entry, b"{}")
@@ -139,13 +734,31 @@ def _stage(coordinator, authority):
     return entry
 
 
+def _prepared_claim(pool, authority, worker_id=1):
+    return pool.prepare(
+        authority,
+        worker_id=worker_id,
+        instance_id=uuid4(),
+        generation=1,
+        credential="test-only",
+        instance_proof="test-only",
+        message=None,
+        wire_budget=4096,
+    )
+
+
 def _claimed_child(coordinator, authority):
     """Supply a real child at the Claim handoff, with no synthetic business state."""
     import socket
 
     parent, child = socket.socketpair()
     parent.settimeout(2)
-    spawn, process = coordinator._spawn_child(child, module._clock() + 3, 512 * 1024 * 1024)
+    spawn, process = coordinator._spawn_child(
+        child,
+        module._clock() + 3,
+        512 * 1024 * 1024,
+        module="dlr.control.services.result_child_v4",
+    )
     assert parent.recv(1) == b"R"
     configuration = module.settings.model_dump(mode="json")
     configuration["database_url"] = authority._sessions.kw["bind"].url.render_as_string(
@@ -209,7 +822,7 @@ if len(sys.argv) == 2:
     from unittest.mock import patch
 
     from dlr.control.services import claim_envelope_v4
-    from dlr.control.services.result_preload_v4 import _load_dependencies
+    from dlr.control.services import claim_preload_v4, result_preload_v4
     root = Path(sys.argv[1])
     real_stat = os.stat
     def stat(path, *args, **kwargs):
@@ -226,7 +839,8 @@ if len(sys.argv) == 2:
     ):
         envelope.check()
         assert envelope._limits == (402653184, 32)
-    _load_dependencies()
+    for preload in (claim_preload_v4, result_preload_v4):
+        preload._load_dependencies()
 else:
     from dlr.control.services.result_preload_v4 import main
     assert main() == 1   # The test closes the channel without handing over a request.
@@ -321,7 +935,79 @@ def test_preload_handoff_reads_one_metadata_frame_before_ready(monkeypatch, late
                 },
             )
             assert module._read_frame(parent) == {"state": "ready"}
-            assert opened == [(space, True), (space, False)]
+            assert opened == [(space, True)]
+        finally:
+            parent.close()
+            thread.join(4)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_claim_preload_hands_over_only_after_request_and_deadline(monkeypatch, late):
+    from dlr.control.services import claim_child_v4, claim_preload_v4
+
+    snapshot = {
+        **module._child_settings(),
+        "worker_v4_control_slots": 2,
+        "control_ha_slot": "b",
+        "postgres_capacity_token": None,
+    }
+    space = snapshot["worker_v4_claim_child_address_space_bytes"]
+    checked, opened, requests = [], [], []
+    envelope = SimpleNamespace(check=lambda: checked.append(True), close=lambda: None)
+    signature = inspect.signature(module.ClaimEnvelope.open)
+
+    def open_envelope(**kwargs):
+        binding = signature.bind(**kwargs)
+        binding.apply_defaults()
+        opened.append(
+            (binding.arguments["child_address_space_bytes"], binding.arguments["preload"])
+        )
+        return envelope
+
+    def run(channel, address_space, *, _first_request, _envelope):
+        assert address_space == space
+        assert _envelope is envelope
+        assert os.environ["DLR_RABBITMQ_URL"] == snapshot["rabbitmq_url"]
+        assert os.environ["DLR_RABBITMQ_MANAGEMENT_URL"] == snapshot["rabbitmq_management_url"]
+        assert os.environ["DLR_WORKER_V4_CONTROL_SLOTS"] == "2"
+        requests.append(_first_request)
+        return {"state": "ready"}
+
+    monkeypatch.setattr(module.ClaimEnvelope, "open", open_envelope)
+    monkeypatch.setattr(claim_preload_v4, "_restrict", lambda *_: None)
+    monkeypatch.setattr(claim_preload_v4, "_load_dependencies", lambda: None)
+    monkeypatch.setattr(claim_child_v4, "_run", run)
+    now = None
+    monkeypatch.setattr(claim_preload_v4, "_clock", lambda: now or time.monotonic())
+    parent, child = socket.socketpair()
+    monkeypatch.setattr(sys, "argv", ["preload", str(child.detach()), str(os.getpid()), str(space)])
+    with parent, patch.dict(os.environ, {}, clear=True):
+        parent.settimeout(4)
+        thread = threading.Thread(target=claim_preload_v4.main)
+        thread.start()
+        try:
+            assert module._read_exact(parent, 1) == b"R"
+            assert opened == [(space, True)]
+            deadline = struct.unpack("!d", module._read_exact(parent, 8))[0]
+            assert deadline > time.monotonic()
+            if late:
+                now = deadline
+            parent.sendall(b"T")
+            if late:
+                assert parent.recv(1) == b""
+                return
+            assert module._read_exact(parent, 1) == b"G" and len(checked) >= 2
+            request = {
+                "settings": snapshot,
+                "dispatch": None,
+                "resume_token": None,
+                "control_deadline": time.monotonic() + 4,
+            }
+            module._send_frame(parent, request)
+            thread.join(4)
+            assert requests == [request]
+            assert not thread.is_alive()
         finally:
             parent.close()
             thread.join(4)
@@ -390,14 +1076,8 @@ class ResultChildLifetimeTests(unittest.TestCase):
                 metadata.update(attempt_proof=proof, credential=credential)
                 matches = proof == current and credential == "test-only"
                 original = pool._warm
-                with patch.object(
-                    pool, "anticipate_result", wraps=pool.anticipate_result
-                ) as next_child:
-                    entry = pool.begin_result(authority, metadata=metadata, body_bytes=2)
-                    if matches:
-                        next_child.assert_called_once_with(authority)
-                    else:
-                        next_child.assert_not_called()
+                entry = pool.begin_result(authority, metadata=metadata, body_bytes=2)
+                self.assertEqual(pool._warm is not None, matches)
                 self.assertTrue(original.finished.wait(3))
                 if matches:
                     spare = pool._warm
@@ -405,7 +1085,6 @@ class ResultChildLifetimeTests(unittest.TestCase):
                     with spare.condition:
                         self.assertTrue(spare.condition.wait_for(lambda w=spare: w.transport, 3))
                         self.assertIsNot(spare.transport.process, entry.process)
-                    self.assertIsNone(spare.demand)
                 self.assertEqual(len(children), 2 if matches else 1)
                 self.assertTrue(pool.end_result(entry))
                 pool.close()
@@ -467,8 +1146,8 @@ class ResultChildLifetimeTests(unittest.TestCase):
             original = warm.take
             discard = warm.slot._discard_unpublished
 
-            def take(deadline):
-                transport = original(deadline)
+            def take(deadline, **kwargs):
+                transport = original(deadline, **kwargs)
                 assert transport is not None
                 transferred.set()
                 assert release.wait(3)
@@ -565,6 +1244,166 @@ class ResultChildLifetimeTests(unittest.TestCase):
                     self.assertFalse(entry.spawn.thread.is_alive())
             self.assertEqual(len(children), 1)
 
+    @pytest.mark.skipif(
+        os.environ.get("DLR_TEST_CLAIM_PROCESS") != "1",
+        reason="requires the bounded Linux deployment fixture",
+    )
+    def test_real_claim_preload_imports_and_hands_over_without_a_request(self):
+        diagnostic = """
+import json, sys, time
+from dlr.control.services import claim_preload_v4 as child
+def timed(name, function):
+    def run(*args, **kwargs):
+        started = time.monotonic()
+        try:
+            return function(*args, **kwargs)
+        except BaseException as exc:
+            print(json.dumps({'phase': name, 'elapsed': time.monotonic() - started,
+                              'exception': type(exc).__name__}),
+                  file=sys.stderr, flush=True)
+            raise
+        finally:
+            print(json.dumps({'phase': name, 'elapsed': time.monotonic() - started}),
+                  file=sys.stderr, flush=True)
+    return run
+original_restrict = child._restrict
+def restrict(*args, **kwargs):
+    result = original_restrict(*args, **kwargs)
+    from dlr.control.services import claim_envelope_v4 as envelope
+    envelope.ClaimEnvelope.open = staticmethod(
+        timed('envelope_open', envelope.ClaimEnvelope.open))
+    return result
+child._restrict = restrict
+child._load_dependencies = timed('dependencies', child._load_dependencies)
+raise SystemExit(child.main())
+"""
+        parent, channel = socket.socketpair()
+        failure = None
+        with parent, channel:
+            started = module._clock()
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    diagnostic,
+                    str(channel.fileno()),
+                    str(os.getpid()),
+                    str(module.settings.worker_v4_claim_child_address_space_bytes),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+                pass_fds=(channel.fileno(),),
+                env={},
+            )
+            channel.close()
+            try:
+                parent.settimeout(5.0)
+                ready = module._read_exact(parent, 9)
+                ready_at = module._clock()
+                self.assertEqual(ready[:1], b"R")
+                idle_until = struct.unpack("!d", ready[1:])[0]
+                self.assertLessEqual(ready_at, started + 5.0)
+                self.assertGreater(idle_until, ready_at)
+                self.assertLessEqual(idle_until, ready_at + module.IDLE_SECONDS)
+                parent.sendall(b"T")
+                self.assertEqual(module._read_exact(parent, 1), b"G")
+            except BaseException as exc:
+                failure = exc
+            finally:
+                parent.close()
+                process.wait(timeout=3)
+                diagnostic_output = process.stderr.read().decode("ascii").strip()
+                process.stderr.close()
+                if failure is not None:
+                    failure.add_note(diagnostic_output)
+        if failure is not None:
+            raise failure
+        self.assertEqual(process.returncode, 1, diagnostic_output)
+
+    def test_idle_claim_reuses_one_pid_without_extending_handoff_deadline(self):
+        with (
+            _world(slots=2) as (pool, authority, children),
+            patch.object(module.settings, "control_ha_slot", "a"),
+        ):
+            pool.anticipate_claim(authority)
+            warm = pool._claim_warm
+            with warm.condition:
+                self.assertTrue(warm.condition.wait_for(lambda: warm.transport is not None, 3))
+                child = warm.transport.process
+            take_limits = []
+            original_take = warm.take
+
+            def take(deadline, *, handoff_after=5.0):
+                take_limits.append((module._clock(), deadline, handoff_after))
+                return original_take(deadline, handoff_after=handoff_after)
+
+            with patch.object(warm, "take", side_effect=take):
+                entry = _prepared_claim(pool, authority)
+            self.assertEqual(len(take_limits), 1)
+            self.assertEqual(take_limits[0][2], 5.0)
+            self.assertIs(entry.process, child)
+            self.assertEqual(entry.decision, "ACK_NOOP")
+            self.assertEqual(list(pool.stream(entry)), [b"x"])
+            self.assertIsNotNone(child.poll())
+            self.assertEqual(len(children), 1)
+
+    def test_claim_and_result_warm_children_occupy_both_original_slots(self):
+        with (
+            _world(slots=2) as (pool, authority, children),
+            patch.object(module.settings, "control_ha_slot", "a"),
+        ):
+            pool.anticipate_claim(authority)
+            pool.anticipate_result(authority)
+            claim, result = pool._claim_warm, pool._warm
+            for warm in (claim, result):
+                with warm.condition:
+                    self.assertTrue(
+                        warm.condition.wait_for(lambda item=warm: item.transport is not None, 3)
+                    )
+            self.assertIsNot(claim.slot, result.slot)
+            self.assertEqual(len(pool._slots), 2)
+            self.assertEqual(len(children), 2)
+            with pool._borrow(3, existing=True, result=True) as (slot, attached):
+                self.assertIs(attached, result)
+                self.assertIs(slot, result.slot)
+                entry = slot.begin_result(
+                    authority, metadata=_metadata(3), body_bytes=2, warm=attached
+                )
+                pool.send_result(entry, b"{}")
+                pool.finish_result(entry)
+            self.assertIsNone(claim.transport.process.poll())
+            pool.close()
+            self.assertTrue(all(child.poll() is not None for child in children))
+            self.assertFalse(pool._shutdown_failures)
+
+    def test_single_slot_never_starts_claim_preload(self):
+        with (
+            _world(slots=1) as (pool, authority, children),
+            patch.object(module.settings, "control_ha_slot", "a"),
+        ):
+            pool.anticipate_claim(authority)
+            self.assertIsNone(pool._claim_warm)
+            self.assertFalse(children)
+
+    def test_mismatched_warm_coexists_when_a_cold_claim_slot_is_available(self):
+        with (
+            _world(slots=2) as (pool, authority, children),
+            patch.object(module.settings, "control_ha_slot", "a"),
+        ):
+            pool.anticipate_result(authority)
+            warm = pool._warm
+            with warm.condition:
+                self.assertTrue(warm.condition.wait_for(lambda: warm.transport is not None, 3))
+                child = warm.transport.process
+            entry = _prepared_claim(pool, authority)
+            self.assertIsNot(entry.process, child)
+            self.assertIsNone(child.poll())
+            self.assertEqual(list(pool.stream(entry)), [b"x"])
+            self.assertEqual(len(children), 2)
+
     def test_claim_preempts_spare_only_after_reap_and_idle_does_not_rotate(self):
         with (
             _world(slots=2) as (pool, authority, children),
@@ -612,6 +1451,7 @@ class ResultChildLifetimeTests(unittest.TestCase):
             self.assertIs(stage.process, old.process)
             coordinator.send_result(stage, b"{}")
             coordinator.finish_result(stage)
+            self.assertIsNone(stage.process.poll())
             deadline = stage.deadline
             metadata = {**stage.pending_finalize, "receipt_nonce": str(uuid4())}
             final = coordinator.begin_result(authority, metadata=metadata, body_bytes=2)
@@ -943,6 +1783,7 @@ class ResultChildLifetimeTests(unittest.TestCase):
                         (b"content-length", b"2"),
                         (b"content-type", b"application/json"),
                         (b"x-dlr-worker-attempt-proof", b"test-only-attempt"),
+                        (b"x-dlr-result-timeout-us", b"5000000"),
                         (b"x-dlr-result-observation-nonce", metadata["observation_nonce"].encode()),
                     ],
                 },

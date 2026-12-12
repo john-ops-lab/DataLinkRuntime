@@ -24,6 +24,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -280,6 +281,31 @@ def test_global_application_buffer_is_64_mib_and_scope_cleanup_is_symmetric():
     for scope in scopes:
         scope.release_all()
     assert budget.used_bytes == 0
+
+
+def test_reconcile_only_activates_subscriptions_without_a_local_listener(runtime_world):
+    from dlr.control.services import ingress_capacity, subscription_activation_policy
+
+    first, second = runtime_world["subscriptions"](2)
+    source = GatedSource()
+    manager = runtime_world["manager"](source)
+    assert manager.start_once(first)
+    assert source.contexts.get(timeout=5).subscription_id == first
+    with (
+        patch.object(
+            subscription_activation_policy,
+            "legacy_policy_gate",
+            wraps=subscription_activation_policy.legacy_policy_gate,
+        ) as policy,
+        patch.object(
+            ingress_capacity, "activate_profile", wraps=ingress_capacity.activate_profile
+        ) as profile,
+    ):
+        manager.reconcile_once()
+        assert source.contexts.get(timeout=5).subscription_id == second
+        manager.reconcile_once()
+        assert manager.active_count == 2
+        assert policy.call_count == profile.call_count == 1
 
 
 def test_sixteen_native_owners_have_no_waiting_queue_or_worker_slot(runtime_world, session_factory):

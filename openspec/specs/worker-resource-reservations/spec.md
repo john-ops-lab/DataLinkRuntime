@@ -48,6 +48,10 @@ CPU 预留 MUST 不低于 Worker 对该 limit 实际设置的 cgroup 配额，�
 
 held 绑定同一 Execution、派发 generation、Worker 身份、instance_id 与 instance_generation。Claim 后的占用及清理结算须进一步绑定同一 Attempt 及其 fencing_token；其他实例或 Attempt 的凭据不能结算这份预留。
 
+#### Scenario: 较早的扫描事务遇到较晚提交的心跳候选
+- **WHEN** 已有 held 仍在原 TTL 内，其他资格均满足，唯一无法确认的是扫描事务的 xid 顺序不足以独立证明较晚提交的同实例心跳候选
+- **THEN** 扫描者 MUST 保留同一代 held 及原截止，继续计入占用，交由后续独立事务复核。此次观察不得推进 generation、续期或授权分配、发布、Claim 或签发 proof。若已确认到期、撤销或其他资格失效，仍按原规则处理。
+
 #### Scenario: Confirm 不明后 held 过期
 - **WHEN** 发布可能成功但确认丢失，held随后到期
 - **THEN** 数据库先撤销旧预留/generation再重新选址，旧消息不能执行；迟到Confirm不能复活旧Outbox或抹掉责任

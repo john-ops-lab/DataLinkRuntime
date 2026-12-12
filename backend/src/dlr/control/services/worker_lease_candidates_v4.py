@@ -9,12 +9,14 @@ an old process, authorizes a takeover, or completes the v4 deployment gate.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import BigInteger, func, literal_column, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from dlr.common.lease_proof_wire_v4 import verify_worker_proof_signature
 from dlr.common.worker_protocol_v4 import INSTANCE_LEASE_SECONDS
 from dlr.control.models import Worker, WorkerInstanceHistory, WorkerLeaseCandidateV4
 from dlr.control.services import worker_availability, worker_credentials, worker_instances
@@ -22,6 +24,7 @@ from dlr.control.services.worker_lease_proof_v4 import (
     IssuedObservationProof,
     LeaseProofBinding,
     LeaseProofError,
+    _timestamp,
     issue_observation_proof,
     public_key_bytes,
     verify_observation_proof,
@@ -98,22 +101,28 @@ def _xid(session: Session) -> int:
     return xid
 
 
-def _committed_xid_matches(current: object, writer: object, tuple_xid: object) -> bool:
-    """Fail closed when a 32-bit xmin cannot identify the stored full xid.
+LeaseObservation = Literal["confirmed", "newer_writer", "invalid"]
 
-    The observer must use a later assigned xid, and the writer must be within
-    half a 32-bit xid space of it. This does not prove cluster identity,
-    failover safety or a commit deadline.
-    """
-    return bool(
-        type(current) is int
-        and type(writer) is int
-        and type(tuple_xid) is int
-        and 0 < writer < current < 2**63
-        and current - writer < 2**31
-        and 3 <= tuple_xid < 2**32
-        and writer % 2**32 == tuple_xid
-    )
+
+def _xid_observation(current: object, writer: object, tuple_xid: object) -> LeaseObservation:
+    """Only an independently later full xid may confirm the 32-bit tuple xmin."""
+    if (
+        type(current) is not int
+        or type(writer) is not int
+        or type(tuple_xid) is not int
+        or not 0 < current < 2**63
+        or not 0 < writer < 2**63
+        or writer == current
+        or abs(current - writer) >= 2**31
+        or not 3 <= tuple_xid < 2**32
+        or writer % 2**32 != tuple_xid
+    ):
+        return "invalid"
+    return "confirmed" if writer < current else "newer_writer"
+
+
+def _committed_xid_matches(current: object, writer: object, tuple_xid: object) -> bool:
+    return _xid_observation(current, writer, tuple_xid) == "confirmed"
 
 
 def _ref(row: WorkerLeaseCandidateV4) -> CandidateRef:
@@ -172,31 +181,39 @@ def _worker_and_candidate(
     return worker, candidate
 
 
-def _already_committed(session: Session, row: WorkerLeaseCandidateV4) -> None:
+def _tuple_observation(session: Session, row: WorkerLeaseCandidateV4) -> LeaseObservation:
     current_xid = _xid(session)
     tuple_xid = session.scalar(
         select(literal_column("worker_lease_candidates_v4.xmin::text::bigint", type_=BigInteger()))
         .select_from(WorkerLeaseCandidateV4)
         .where(WorkerLeaseCandidateV4.worker_id == row.worker_id)
     )
-    # xmin is only 32-bit; a wrapped or unknown full-xid epoch fails closed.
-    if not _committed_xid_matches(current_xid, row.writer_xid, tuple_xid):
+    return _xid_observation(current_xid, row.writer_xid, tuple_xid)
+
+
+def _already_committed(session: Session, row: WorkerLeaseCandidateV4) -> None:
+    if _tuple_observation(session, row) != "confirmed":
         raise LeaseCandidateError("lease candidate unavailable")
 
 
-def has_current_committed_lease(session: Session, worker: Worker, *, now: datetime) -> bool:
-    """Check the fenced instance while the caller holds its Worker row lock."""
+def current_lease_observation(
+    session: Session, worker: Worker, *, now: datetime
+) -> LeaseObservation:
+    """A newer writer is inconclusive only while every binding and time fence is live."""
     try:
         _, row = _worker_and_candidate(session, worker.id)
-        _already_committed(session, row)
+        observation = _tuple_observation(session, row)
     except LeaseCandidateError:
-        return False
-    # This read is the independent observation, so it must still be timely.
-    # A committed tuple alone cannot prove a renewal made it past the old fence.
-    observed_at = max(now, worker_availability.current_time(session))
-    return not row.retired and observed_at < min(
+        return "invalid"
+    if row.retired or max(now, worker_availability.current_time(session)) >= min(
         row.nominal_until, row.guard_until, row.proof_before
-    )
+    ):
+        return "invalid"
+    return observation
+
+
+def has_current_committed_lease(session: Session, worker: Worker, *, now: datetime) -> bool:
+    return current_lease_observation(session, worker, now=now) == "confirmed"
 
 
 def create_initial_candidate(
@@ -355,8 +372,9 @@ def validate_current_proof(
     generation: int,
     token: str,
     authority: ProofAuthority,
+    allow_one_renewal: bool = False,
 ) -> WorkerLeaseCandidateV4:
-    """Validate under retained locks; this alone does not authorize an API."""
+    """Validate under retained locks, including one proven in-flight renewal."""
     _instance_args(worker_id, instance_id, generation)
     if type(authority) is not ProofAuthority:
         raise LeaseCandidateError("lease candidate unavailable")
@@ -375,8 +393,38 @@ def validate_current_proof(
         worker_credentials._confirm_runtime_credential_at_locked(
             session, worker_id, credential, now
         )
+        binding = _binding(row, authority)
+        signed = verify_worker_proof_signature(token, authority.public_key)
+        if allow_one_renewal and signed is not None and row.revision == signed.revision + 1:
+            epoch = datetime(1970, 1, 1, tzinfo=UTC)
+            if (
+                signed.cluster_id != authority.cluster_id
+                or signed.authority_epoch != authority.authority_epoch
+                or signed.worker_id != row.worker_id
+                or signed.worker_identity_id != row.worker_identity_id
+                or signed.instance_id != row.instance_id
+                or signed.generation != row.instance_generation
+                or signed.candidate_id == row.candidate_id
+                or _timestamp(row.guard_until) != signed.nominal_us
+                or _timestamp(row.proof_before) != min(signed.nominal_us, signed.guard_us)
+                or _timestamp(row.nominal_until) <= signed.nominal_us
+            ):
+                raise LeaseCandidateError("lease candidate unavailable")
+            binding = LeaseProofBinding(
+                authority.cluster_id,
+                authority.authority_epoch,
+                signed.worker_id,
+                signed.worker_identity_id,
+                signed.instance_id,
+                signed.generation,
+                signed.revision,
+                signed.candidate_id,
+                epoch + timedelta(microseconds=signed.nominal_us),
+                epoch + timedelta(microseconds=signed.guard_us),
+                epoch + timedelta(microseconds=signed.proof_before_us),
+            )
         if not verify_observation_proof(
-            token=token, key=authority.key, binding=_binding(row, authority), database_now=now
+            token=token, key=authority.key, binding=binding, database_now=now
         ):
             raise LeaseCandidateError("lease candidate unavailable")
         return row
@@ -395,15 +443,22 @@ def stage_renewal_candidate(
     authority: ProofAuthority,
 ) -> CandidateRef:
     """Stage one successor candidate; a later transaction must prove commit."""
-    row = validate_current_proof(
-        session,
-        worker_id=worker_id,
-        credential=credential,
-        instance_id=instance_id,
-        generation=generation,
-        token=token,
-        authority=authority,
-    )
+    _instance_args(worker_id, instance_id, generation)
+    if type(authority) is not ProofAuthority:
+        raise LeaseCandidateError("lease candidate unavailable")
+    try:
+        worker_credentials.authenticate_runtime_credential(session, worker_id, credential)
+        _, row = _worker_and_candidate(session, worker_id)
+        if (
+            row.instance_id != instance_id
+            or row.instance_generation != generation
+            or row.retired is not False
+        ):
+            raise LeaseCandidateError("lease candidate unavailable")
+        _already_committed(session, row)
+        worker_credentials.authenticate_runtime_credential(session, worker_id, credential)
+    except worker_credentials.WorkerCredentialError:
+        raise LeaseCandidateError("lease credential unavailable") from None
     if row.revision >= 2**63 - 1:
         raise LeaseCandidateError("lease candidate unavailable")
     # Recheck the proof with the actual DB clock immediately before changing
@@ -416,15 +471,37 @@ def stage_renewal_candidate(
     except worker_credentials.WorkerCredentialError:
         raise LeaseCandidateError("lease credential unavailable") from None
     old_binding = _binding(row, authority)
-    if not verify_observation_proof(
-        token=token, key=authority.key, binding=old_binding, database_now=now
-    ):
+    signed = verify_worker_proof_signature(token, authority.public_key)
+    if signed is None:
         raise LeaseCandidateError("lease candidate unavailable")
-    old_effective = min(row.nominal_until, row.guard_until)
-    nominal = now + timedelta(seconds=INSTANCE_LEASE_SECONDS)
+    if row.revision == signed.revision:
+        if not verify_observation_proof(
+            token=token, key=authority.key, binding=old_binding, database_now=now
+        ):
+            raise LeaseCandidateError("lease candidate unavailable")
+    elif row.revision != signed.revision + 1:
+        raise LeaseCandidateError("lease candidate unavailable")
     worker = session.get(Worker, worker_id)
     if worker is None:
         raise LeaseCandidateError("lease candidate unavailable")
+    if row.revision == signed.revision + 1:
+        if (
+            signed.cluster_id != authority.cluster_id
+            or signed.authority_epoch != authority.authority_epoch
+            or signed.worker_id != row.worker_id
+            or signed.worker_identity_id != row.worker_identity_id
+            or signed.instance_id != row.instance_id
+            or signed.generation != row.instance_generation
+            or signed.candidate_id == row.candidate_id
+            or _timestamp(row.guard_until) != signed.nominal_us
+            or _timestamp(row.proof_before) > min(signed.nominal_us, signed.guard_us)
+            or now >= min(row.nominal_until, row.guard_until)
+            or worker.instance_lease_until != row.nominal_until
+        ):
+            raise LeaseCandidateError("lease candidate unavailable")
+        return _ref(row)
+    old_effective = min(row.nominal_until, row.guard_until)
+    nominal = now + timedelta(seconds=INSTANCE_LEASE_SECONDS)
     row.revision += 1
     row.candidate_id = uuid4()
     row.proof_before = old_effective

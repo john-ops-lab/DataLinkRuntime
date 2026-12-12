@@ -18,6 +18,7 @@ from dlr.control.models.cache_governance import (
     WorkerCacheSnapshot,
     WorkerCacheSnapshotItem,
 )
+from dlr.control.models.claim_operation_v4 import ClaimOperationV4
 from dlr.control.models.control_process_instance import ControlProcessInstance
 from dlr.control.models.execution import (
     Execution,
@@ -119,6 +120,7 @@ from dlr.control.models.worker_pool import (
 __all__ = [
     "AttemptLeaseCandidateV4",
     "AttemptResultIntentV4",
+    "ClaimOperationV4",
     "ControlProcessInstance",
     "SubscriptionExecutionBatch",
     "SubscriptionExecutionBatchMember",

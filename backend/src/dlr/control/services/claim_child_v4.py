@@ -19,16 +19,119 @@ import struct
 import sys
 import time
 from contextlib import suppress
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from dlr.control.services.claim_envelope_v4 import ClaimEnvelope
+    from dlr.control.services.claim_operations_v4 import StoredClaimOperation
 
 _MAX_FRAME = 131_072
 _CHUNK = 65_536
 
 
-def _read_exact(channel: socket.socket, size: int) -> bytes:
+def _reauthenticate_offer(
+    session: Any,
+    *,
+    key: dict[str, Any],
+    message: Any,
+    get_fence: Any,
+    get_proof_authority: Any,
+    existing_offer: Any,
+) -> tuple[Any, Any, bytes]:
+    from dlr.control.services import claim_operations_v4, worker_claim_v4
+
+    fence = get_fence(session)
+    proof = get_proof_authority(session)
+    row = claim_operations_v4.record_for_message(session, **key, message=message)
+    if row is None:
+        raise ValueError("Claim operation changed")
+    decision, stored = existing_offer(session, row, fence, proof)
+    wire = decision._wire_bytes or worker_claim_v4._serialize_claim(decision)
+    return decision, stored, wire
+
+
+def _confirmation_deadline(
+    stored: StoredClaimOperation,
+    input_cutoff: float,
+    observed_at: datetime,
+    absolute_ns: int | None = None,
+) -> datetime:
+    candidate = observed_at + timedelta(seconds=input_cutoff - _clock())
+    if absolute_ns is not None:
+        if type(absolute_ns) is not int or not 0 < absolute_ns < 2**63:
+            raise ValueError("Claim confirmation unavailable")
+        absolute = datetime.fromtimestamp(absolute_ns // 1_000_000_000, tz=UTC)
+        absolute += timedelta(microseconds=(absolute_ns % 1_000_000_000) // 1000)
+        candidate = min(candidate, absolute)
+    confirm_until = min(candidate, stored.prepare_until)
+    if stored.confirm_until is not None:
+        confirm_until = min(confirm_until, stored.confirm_until)
+    if confirm_until <= observed_at:
+        raise ValueError("Claim confirmation unavailable")
+    return confirm_until
+
+
+def _validate_resume_operation(stored: StoredClaimOperation) -> None:
+    if (
+        stored.proposal is None
+        or stored.state not in {"prepared", "committed"}
+        or (stored.state == "committed" and stored.confirm_until is None)
+    ):
+        raise ValueError("Claim confirmation unavailable")
+
+
+def _check_confirmation_authority(
+    *, deadline: float, input_cutoff: float, local_check: Any, fence_check: Any
+) -> None:
+    cutoff = min(deadline, input_cutoff)
+    if _clock() >= cutoff:
+        raise ValueError("Claim confirmation unavailable")
+    local_check()
+    fence_check()
+    if _clock() >= cutoff:
+        raise ValueError("Claim confirmation unavailable")
+    local_check()
+
+
+def _persist_confirmation_deadline(
+    session: Any,
+    *,
+    proposal_token: str,
+    stored: StoredClaimOperation,
+    input_cutoff: float,
+    check_authority: Any,
+    absolute_ns: int | None = None,
+) -> StoredClaimOperation:
+    from dlr.control.services import claim_operations_v4, worker_availability
+
+    observed_at = worker_availability.current_time(session)
+    confirm_until = _confirmation_deadline(stored, input_cutoff, observed_at, absolute_ns)
+    bound = claim_operations_v4.bind_confirm_deadline(
+        session,
+        proposal_token=proposal_token,
+        stored=stored,
+        confirm_until=confirm_until,
+    )
+    if bound.confirm_until is None:
+        raise ValueError("Claim confirmation unavailable")
+    if worker_availability.current_time(session) >= bound.confirm_until:
+        raise ValueError("Claim confirmation unavailable")
+    check_authority()
+    session.commit()
+    return bound
+
+
+def _read_exact(channel: socket.socket, size: int, *, deadline: float | None = None) -> bytes:
     result = bytearray()
     while len(result) < size:
+        if deadline is not None:
+            # A partial read must not renew the original request budget.
+            remaining = deadline - _clock()
+            if remaining <= 0:
+                raise TimeoutError("Claim frame deadline expired")
+            channel.settimeout(remaining)
         chunk = channel.recv(min(_CHUNK, size - len(result)))
         if not chunk:
             raise ValueError("Claim parent unavailable")
@@ -36,11 +139,11 @@ def _read_exact(channel: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
-def _read_frame(channel: socket.socket) -> dict[str, Any]:
-    size = struct.unpack("!I", _read_exact(channel, 4))[0]
+def _read_frame(channel: socket.socket, *, deadline: float | None = None) -> dict[str, Any]:
+    size = struct.unpack("!I", _read_exact(channel, 4, deadline=deadline))[0]
     if not 0 < size <= _MAX_FRAME:
         raise ValueError("Claim frame unavailable")
-    value = json.loads(_read_exact(channel, size))
+    value = json.loads(_read_exact(channel, size, deadline=deadline))
     if type(value) is not dict:
         raise ValueError("Claim frame unavailable")
     return value
@@ -80,12 +183,22 @@ def _restrict(parent_pid: int, address_space_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_AS, (address_space_bytes, address_space_bytes))
 
 
-def _run(channel: socket.socket, address_space_bytes: int) -> dict[str, object] | None:
+def _run(
+    channel: socket.socket,
+    address_space_bytes: int,
+    *,
+    _first_request: dict[str, Any] | None = None,
+    _envelope: ClaimEnvelope | None = None,
+) -> dict[str, object] | None:
     from dlr.control.services.claim_envelope_v4 import ClaimEnvelope
 
-    envelope = ClaimEnvelope.open(child_address_space_bytes=address_space_bytes)
+    envelope = (
+        _envelope
+        if _envelope is not None
+        else ClaimEnvelope.open(child_address_space_bytes=address_space_bytes)
+    )
     try:
-        request = _read_frame(channel)
+        request = _first_request if _first_request is not None else _read_frame(channel)
         from dlr.common import config
 
         snapshot = request["settings"]
@@ -104,8 +217,18 @@ def _run(channel: socket.socket, address_space_bytes: int) -> dict[str, object] 
 
         # Load these only after replacing the child-local settings instance.
         from dlr.control import db
+        from dlr.control.models import Adapter, Execution, Worker
         from dlr.control.schemas.reliable_runtime import AttemptActionBody
-        from dlr.control.services import worker_candidate_storage_preflight_v4, worker_claim_v4
+        from dlr.control.services import (
+            attempt_lease_candidates_v4,
+            business_credentials_v4,
+            claim_operations_v4,
+            worker_availability,
+            worker_candidate_storage_preflight_v4,
+            worker_claim_v4,
+            worker_lease_candidates_v4,
+            worker_stage_capability_v4,
+        )
         from dlr.control.services import worker_proof_authority_v4 as proof_authority
         from dlr.control.services.attempt import V4AttemptAuthority
         from dlr.control.services.control_declaration_v4 import read_declaration
@@ -126,8 +249,9 @@ def _run(channel: socket.socket, address_space_bytes: int) -> dict[str, object] 
         generation = request["generation"]
         credential = request["credential"]
         instance_proof = request["instance_proof"]
-        message = deserialize_dispatch_message(request["dispatch"])
-        budget = worker_claim_v4.ClaimWireBudget(request["wire_budget"])
+        resume_token = request.get("resume_token")
+        identity = (worker_id, instance, generation)
+        key = dict(worker_id=worker_id, instance_id=instance, generation=generation)
         authority = V4AttemptAuthority(credential, instance, generation)
         declaration = read_declaration(config.settings)
 
@@ -159,88 +283,361 @@ def _run(channel: socket.socket, address_space_bytes: int) -> dict[str, object] 
                 raise ValueError("Claim authority unavailable")
             return proof_authority.for_transaction(session, declaration)
 
-        with db.SessionLocal() as session:
-            fence = get_fence(session)
-            proof = get_proof_authority(session)
+        def cap_until(session: Any, until: datetime) -> None:
+            nonlocal deadline
+            before_read = _clock()
+            now = worker_availability.current_time(session)
+            deadline = min(deadline, before_read + (until - now).total_seconds())
+            local_check()
 
-            def check_preparation() -> None:
-                local_check()
-                fence.check()
-                local_check()
+        def cap_deadline(session: Any, prepare_until: datetime) -> None:
+            cap_until(session, prepare_until)
 
-            decision, proposal = worker_claim_v4.prepare_claim(
+        def existing_offer(session: Any, row: Any, fence: Any, proof: Any) -> tuple[Any, Any]:
+            original = None
+
+            def open_proposal() -> Any:
+                nonlocal original
+                if row.state != "prepared":
+                    raise ValueError("Claim already committed")
+                cap_deadline(session, row.prepare_until)
+                original = claim_operations_v4.open_record(session, row)
+                if original.proposal is None:
+                    raise ValueError("Claim preparation unavailable")
+                return original.proposal
+
+            decision = worker_claim_v4._claim_fixed(
                 session,
                 worker_id,
                 message,
                 authority,
-                wire_budget=budget,
-                proof_context=worker_claim_v4.ClaimProofContext(proof, instance_proof),
-                check_authority=check_preparation,
+                _wire_budget=budget,
+                _proof_context=worker_claim_v4.ClaimProofContext(proof, instance_proof),
+                _replay=open_proposal,
             )
-        wire = decision._wire_bytes or worker_claim_v4._serialize_claim(decision)
-        if len(wire) > budget.max_response_bytes:
-            raise ValueError("Claim response unavailable")
+            if decision.decision == "EXECUTE":
+                local_check()
+                fence.check()
+                if original is None or original.response_wire != decision._wire_bytes:
+                    raise ValueError("Claim snapshot changed")
+            return decision, original if decision.decision == "EXECUTE" else None
+
+        stored = None
+        proposal_token = request["proposal_token"]
+        if resume_token is not None:
+            # A receiving Control admits the child before reading any private material.
+            # This handshake verifies the original wire digest, but sends no business data.
+            with db.SessionLocal() as session:
+                fence = get_fence(session)
+                proof = get_proof_authority(session)
+                worker_lease_candidates_v4.validate_current_proof(
+                    session, **key, credential=credential, token=instance_proof, authority=proof
+                )
+                stored = claim_operations_v4.load_operation(
+                    session, proposal_token=resume_token, identity=identity, live_only=True
+                )
+                cap_deadline(session, stored.prepare_until)
+                if stored.confirm_until is not None:
+                    cap_until(session, stored.confirm_until)
+                _validate_resume_operation(stored)
+                message = stored.message
+                budget = worker_claim_v4.ClaimWireBudget(len(stored.response_wire))
+                fence.check()
+            proposal_token = stored.proposal_token
+            decision_name = "EXECUTE"
+            wire = b""
+        else:
+            message = deserialize_dispatch_message(request["dispatch"])
+            budget = worker_claim_v4.ClaimWireBudget(request["wire_budget"])
+            proposal = None
+            with db.SessionLocal() as session:
+                fence = get_fence(session)
+                proof = get_proof_authority(session)
+                record = claim_operations_v4.record_for_message(session, **key, message=message)
+                if (
+                    record is not None
+                    and record.state == "prepared"
+                    and record.prepare_until > worker_availability.current_time(session)
+                ):
+                    decision, stored = existing_offer(session, record, fence, proof)
+                else:
+                    # A consumed message must follow the current terminal/active disposition.
+                    committed = record is not None and record.state == "committed"
+
+                    def check_preparation() -> None:
+                        local_check()
+                        fence.check()
+
+                    decision, proposal = worker_claim_v4.prepare_claim(
+                        session,
+                        worker_id,
+                        message,
+                        authority,
+                        wire_budget=budget,
+                        proof_context=worker_claim_v4.ClaimProofContext(proof, instance_proof),
+                        check_authority=check_preparation,
+                    )
+                    if committed and proposal is not None:
+                        raise ValueError("Claim already committed")
+            wire = decision._wire_bytes or worker_claim_v4._serialize_claim(decision)
+            if len(wire) > budget.max_response_bytes:
+                raise ValueError("Claim response unavailable")
+            if proposal is not None:
+                with db.SessionLocal() as session:
+                    write_fence = get_fence(session)
+                    now = worker_availability.current_time(session)
+
+                    def check_write() -> None:
+                        local_check()
+                        write_fence.check()
+
+                    stored = claim_operations_v4.prepare_operation(
+                        session,
+                        **key,
+                        message=message,
+                        proposal_token=proposal_token,
+                        decision=decision.decision,
+                        response_wire=wire,
+                        proposal=proposal,
+                        prepare_until=now + timedelta(seconds=deadline - _clock()),
+                        retain_until=now + timedelta(days=7),
+                        check_authority=check_write,
+                    )
+                    session.rollback()
+                    # Reauthenticate after every write, including the successful
+                    # insert, before returning any stored secret or proposal.
+                    with db.SessionLocal() as readback:
+                        decision, stored, wire = _reauthenticate_offer(
+                            readback,
+                            key=key,
+                            message=message,
+                            get_fence=get_fence,
+                            get_proof_authority=get_proof_authority,
+                            existing_offer=existing_offer,
+                        )
+            decision_name = decision.decision
+            if stored is not None:
+                proposal_token = stored.proposal_token
+            del decision
         local_check()
-        _send_frame(channel, {"decision": decision.decision, "size": len(wire)})
-        channel.sendall(wire)
-        if proposal is None:
+        _send_frame(
+            channel,
+            dict(
+                decision=decision_name,
+                size=len(wire),
+                proposal_token=proposal_token,
+                deadline=deadline,
+            ),
+        )
+        if wire:
+            channel.sendall(wire)
+        if decision_name != "EXECUTE":
             return None
-        # Do not keep the business snapshot while waiting for confirmation.
-        del wire, decision
+        del wire, stored
         remaining = deadline - _clock()
         if remaining <= 0:
             raise ValueError("Claim authority unavailable")
         channel.settimeout(remaining)
         command = _read_frame(channel)
-        if set(command) != {"op", "instance_proof", "input_cutoff"} or command["op"] != "finalize":
+        if (
+            set(command)
+            not in (
+                {"op", "instance_proof", "input_cutoff"},
+                {"op", "instance_proof", "input_cutoff", "confirm_until_ns"},
+            )
+            or command["op"] != "finalize"
+        ):
             raise ValueError("Claim confirmation unavailable")
         final_proof = command["instance_proof"]
         input_cutoff = command["input_cutoff"]
+        confirm_until_ns = command.get("confirm_until_ns")
         if (
             type(final_proof) is not str
             or type(input_cutoff) is not float
             or not math.isfinite(input_cutoff)
             or input_cutoff > _clock() + 5.0
+            or (
+                confirm_until_ns is not None
+                and (type(confirm_until_ns) is not int or not 0 < confirm_until_ns < 2**63)
+            )
         ):
             raise ValueError("Claim confirmation unavailable")
         local_check()
         with db.SessionLocal() as session:
             fence = get_fence(session)
             proof = get_proof_authority(session)
-            result = worker_claim_v4.finalize_claim(
+            operation = claim_operations_v4.load_operation(
                 session,
-                worker_id,
-                message,
-                authority,
-                wire_budget=budget,
-                proof_context=worker_claim_v4.ClaimProofContext(proof, final_proof),
-                proposal=proposal,
+                proposal_token=proposal_token,
+                for_update=True,
+                identity=identity,
+                live_only=True,
             )
-            if result.decision != "EXECUTE":
-                session.rollback()
-                _send_frame(channel, {"state": "not_committed", "reason": result.reason})
-                return None
-            candidate, payload = result._attempt_candidate, result.payload
-            if candidate is None or payload is None:
+            cap_deadline(session, operation.prepare_until)
+            if operation.state == "prepared":
+                worker_lease_candidates_v4.validate_current_proof(
+                    session,
+                    **key,
+                    credential=credential,
+                    token=final_proof,
+                    authority=proof,
+                )
+
+                def check_confirmation_authority() -> None:
+                    _check_confirmation_authority(
+                        deadline=deadline,
+                        input_cutoff=input_cutoff,
+                        local_check=local_check,
+                        fence_check=fence.check,
+                    )
+
+                operation = _persist_confirmation_deadline(
+                    session,
+                    proposal_token=proposal_token,
+                    stored=operation,
+                    input_cutoff=input_cutoff,
+                    absolute_ns=confirm_until_ns,
+                    check_authority=check_confirmation_authority,
+                )
+                if operation.confirm_until is None:
+                    raise ValueError("Claim confirmation unavailable")
+                cap_until(session, operation.confirm_until)
+                deadline = min(deadline, input_cutoff)
+                local_check()
+            elif operation.confirm_until is None:
                 raise ValueError("Claim confirmation unavailable")
-            execution_timeout = payload.execution_timeout_seconds
+        with db.SessionLocal() as session:
+            fence = get_fence(session)
+            proof = get_proof_authority(session)
+            operation = claim_operations_v4.load_operation(
+                session,
+                proposal_token=proposal_token,
+                for_update=True,
+                identity=identity,
+                live_only=True,
+            )
+            cap_deadline(session, operation.prepare_until)
+            if operation.confirm_until is None:
+                raise ValueError("Claim confirmation unavailable")
+            cap_until(session, operation.confirm_until)
+            deadline = min(deadline, input_cutoff)
+            local_check()
+            proposal = operation.proposal
+            if proposal is None or operation.decision != "EXECUTE":
+                raise ValueError("Claim confirmation unavailable")
+            if operation.state == "committed":
+                action = AttemptActionBody(
+                    attempt_id=proposal.attempt_id,
+                    fencing_token=proposal.fencing_token,
+                    claim_token=proposal.claim_token,
+                )
+                current, _, candidate_row, _ = attempt_lease_candidates_v4._locked_candidate(
+                    session,
+                    worker_id=worker_id,
+                    attempt_id=proposal.attempt_id,
+                    credential=credential,
+                    instance_id=instance,
+                    generation=generation,
+                    instance_proof=final_proof,
+                    action=action,
+                    authority=proof,
+                )
+                candidate_ref = attempt_lease_candidates_v4._ref(candidate_row)
+                execution = session.get(Execution, current.execution_id)
+                if candidate_ref is None:
+                    raise ValueError("Claim confirmation unavailable")
+                candidate = candidate_ref
+                now = worker_availability.current_time(session)
+                if (
+                    operation.attempt_id != proposal.attempt_id
+                    or candidate.revision != 1
+                    or execution is None
+                    or execution.cancel_requested
+                    or now
+                    >= min(
+                        proposal.lease_expires_at,
+                        candidate_row.nominal_until,
+                        candidate_row.guard_until,
+                    )
+                ):
+                    raise ValueError("Claim confirmation unavailable")
+                adapter = session.get(Adapter, execution.adapter_id)
+                if (
+                    adapter is None
+                    or worker_stage_capability_v4.execution_block_reason(
+                        session, adapter, execution, lock_credentials=True
+                    )
+                    is not None
+                ):
+                    raise ValueError("Claim authorization unavailable")
+                if execution.credential_bindings_snapshot and not execution.dependency_check:
+                    worker = session.get(Worker, worker_id)
+                    body = worker_claim_v4.V4ClaimDecision.model_validate_json(
+                        operation.response_wire
+                    )
+                    if (
+                        worker is None
+                        or body.payload is None
+                        or (
+                            body.payload.secrets
+                            != business_credentials_v4.resolve_values(session, execution, worker)
+                        )
+                    ):
+                        raise ValueError("Claim authorization unavailable")
+                execution_timeout = execution.timeout_seconds_snapshot
+            else:
+                # This transaction already holds the operation lock. Read the driver
+                # metadata here because a refusal can roll back and release the connection.
+                driver = session.connection().connection.driver_connection
+                pg_pid = getattr(getattr(driver, "info", None), "backend_pid", None)
+                result = worker_claim_v4.finalize_claim(
+                    session,
+                    worker_id,
+                    message,
+                    authority,
+                    wire_budget=budget,
+                    proof_context=worker_claim_v4.ClaimProofContext(proof, final_proof),
+                    proposal=proposal,
+                )
+                if result.decision != "EXECUTE":
+                    session.rollback()
+                    _send_frame(
+                        channel,
+                        {
+                            "state": "not_committed",
+                            "decision": result.decision,
+                            "reason": result.reason,
+                            "detail": result._diagnostic_detail,
+                            "execution_id": message.execution_id,
+                            "dispatch_generation": message.dispatch_generation,
+                            "current_dispatch_generation": result._current_dispatch_generation,
+                            "pg_pid": pg_pid,
+                        },
+                    )
+                    return None
+                candidate_result, payload = result._attempt_candidate, result.payload
+                if candidate_result is None or payload is None:
+                    raise ValueError("Claim confirmation unavailable")
+                candidate = candidate_result
+                execution_timeout = payload.execution_timeout_seconds
+                action = AttemptActionBody(
+                    attempt_id=payload.attempt_id,
+                    fencing_token=payload.fencing_token,
+                    claim_token=payload.claim_token,
+                )
+                claim_operations_v4.commit_operation(
+                    session,
+                    proposal_token=proposal_token,
+                    attempt_id=candidate.attempt_id,
+                    lease_expires_at=payload.lease_expires_at,
+                )
             if type(execution_timeout) is not int or not 0 < execution_timeout <= 86_400:
                 raise ValueError("Claim execution timeout unavailable")
-            action = AttemptActionBody(
-                attempt_id=payload.attempt_id,
-                fencing_token=payload.fencing_token,
-                claim_token=payload.claim_token,
-            )
             local_check()
             fence.check()
             local_check()
-            session.commit()
-            local_check()
-        idle_until = math.nextafter(_clock() + execution_timeout + 30.0, -math.inf)
-        _send_frame(
-            channel,
-            {
-                "state": "committed",
+            idle_until = math.nextafter(_clock() + execution_timeout + 30.0, -math.inf)
+            completion = {
                 "candidate": {
                     "worker_id": candidate.worker_id,
                     "attempt_id": candidate.attempt_id,
@@ -253,8 +650,14 @@ def _run(channel: socket.socket, address_space_bytes: int) -> dict[str, object] 
                 "action": action.model_dump(mode="json"),
                 "execution_timeout_seconds": execution_timeout,
                 "result_idle_until": idle_until,
-            },
-        )
+            }
+            if operation.state == "prepared":
+                _send_frame(channel, {"state": "candidate", **completion})
+                local_check()
+                session.commit()
+                local_check()
+        local_check()
+        _send_frame(channel, {"state": "committed", **completion})
         # Returning destroys this Claim frame and its business snapshot before
         # the same bounded interpreter waits for the matching result request.
         return {

@@ -27,6 +27,7 @@ from dlr.common.business_credentials_v4 import BusinessCredentialError
 from dlr.common.config import settings
 from dlr.common.managed_input import controlled_input_mount_name
 from dlr.common.worker_languages_v4 import valid_capabilities
+from dlr.common.worker_protocol_v4 import V4_LEASE_CLOCK_MARGIN_NS
 from dlr.control.models import (
     Adapter,
     AdapterExecutionAdmission,
@@ -63,6 +64,7 @@ from dlr.control.services.attempt_lease_candidates_v4 import (
     AttemptLeaseCandidateError,
     stage_initial_attempt_candidate,
 )
+from dlr.control.services.claim_refusal_detail_v4 import ClaimRefusalDetail
 from dlr.control.services.dispatch import (
     DispatchMessage,
     deserialize_dispatch_message,
@@ -86,6 +88,8 @@ class V4ClaimDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     _wire_bytes: bytes | None = PrivateAttr(default=None)
     _attempt_candidate: AttemptCandidateRef | None = PrivateAttr(default=None)
+    _diagnostic_detail: ClaimRefusalDetail | None = PrivateAttr(default=None)
+    _current_dispatch_generation: int | None = PrivateAttr(default=None)
 
     decision: Literal["EXECUTE", "ACK_NOOP", "DEFER", "REJECT_DLQ", "PAUSE_CONSUMER"]
     reason: str = Field(min_length=1, max_length=64)
@@ -177,9 +181,13 @@ def proposal_from_decision(decision: V4ClaimDecision) -> ClaimProposal:
     )
 
 
-def _pause(session: Session, reason: str) -> V4ClaimDecision:
+def _pause(
+    session: Session, reason: str, detail: ClaimRefusalDetail | None = None
+) -> V4ClaimDecision:
     session.rollback()
-    return V4ClaimDecision(decision="PAUSE_CONSUMER", reason=reason, retry_after_seconds=30)
+    result = V4ClaimDecision(decision="PAUSE_CONSUMER", reason=reason, retry_after_seconds=30)
+    result._diagnostic_detail = detail
+    return result
 
 
 def _lock_source_lower_bound(session: Session, *, adapter_id: int, version_id: int) -> int | None:
@@ -383,6 +391,7 @@ def _claim_fixed(
     _wire_budget: ClaimWireBudget,
     _proof_context: ClaimProofContext,
     _proposal: ClaimProposal | None = None,
+    _replay: Callable[[], ClaimProposal] | None = None,
 ) -> V4ClaimDecision:
     """Prepare a dispatch Claim; the caller must fence and commit it."""
     if type(_wire_budget) is not ClaimWireBudget:
@@ -544,18 +553,23 @@ def _claim_fixed(
         )
     ):
         return _pause(session, "dispatch_identity_invalid")
-    if message.dispatch_generation < execution.dispatch_generation:
+    current_generation = execution.dispatch_generation
+    if message.dispatch_generation < current_generation:
         session.rollback()
-        return V4ClaimDecision(decision="ACK_NOOP", reason="stale_generation")
-    if message.dispatch_generation > execution.dispatch_generation:
-        return _pause(session, "future_generation")
+        result = V4ClaimDecision(decision="ACK_NOOP", reason="stale_generation")
+        result._current_dispatch_generation = current_generation
+        return result
+    if message.dispatch_generation > current_generation:
+        result = _pause(session, "future_generation")
+        result._current_dispatch_generation = current_generation
+        return result
     if requires_reservation:
-        if (
-            execution.target_worker_id != worker_id
-            or reservation is None
-            or row.reservation_id != reservation.id
-        ):
-            return _pause(session, "worker_reservation_unavailable")
+        if execution.target_worker_id != worker_id:
+            return _pause(session, "worker_reservation_unavailable", "target_worker_changed")
+        if reservation is None:
+            return _pause(session, "worker_reservation_unavailable", "reservation_missing")
+        if row.reservation_id != reservation.id:
+            return _pause(session, "worker_reservation_unavailable", "outbox_reservation_mismatch")
         if execution.status in {"succeeded", "dead_letter", "cancelled", "expired"}:
             session.rollback()
             return V4ClaimDecision(decision="ACK_NOOP", reason="terminal")
@@ -566,21 +580,24 @@ def _claim_fixed(
         return _pause(session, "dispatch_generation_not_active")
     if not valid_capabilities(worker.capabilities) or adapter.language not in worker.capabilities:
         return _pause(session, "worker_task_capability_unavailable")
-    if (
-        worker.scheduling_state != "active"
-        or worker.capacity_state != "ready"
-        or not worker_availability.is_effectively_online(worker, now=now)
-        or worker.isolation_preflight_status != "passed"
-        or not isolation_capabilities_ready(worker.isolation_capabilities)
-    ):
-        return _pause(session, "worker_not_ready")
+    if worker.scheduling_state != "active":
+        return _pause(session, "worker_not_ready", "worker_scheduling_inactive")
+    if worker.capacity_state != "ready":
+        return _pause(session, "worker_not_ready", "worker_capacity_not_ready")
+    if not worker_availability.is_effectively_online(worker, now=now):
+        return _pause(session, "worker_not_ready", "worker_heartbeat_offline")
+    if worker.isolation_preflight_status != "passed":
+        return _pause(session, "worker_not_ready", "worker_isolation_preflight")
+    if not isolation_capabilities_ready(worker.isolation_capabilities):
+        return _pause(session, "worker_not_ready", "worker_isolation_capabilities")
     if worker_availability.has_unreconciled_v4_attempt(session, worker, now=now):
         return _pause(session, "worker_recovery_unverified")
     if guard.phase != "idle":
         return _pause(session, "cache_reclamation_in_progress")
-    if requires_reservation and (
-        not worker_reservation.claim_fits(session, worker, capacity)
-        or not worker_reservation.held_valid(
+    if requires_reservation:
+        if not worker_reservation.claim_fits(session, worker, capacity):
+            return _pause(session, "worker_reservation_unavailable", "capacity_does_not_fit")
+        if not worker_reservation.held_valid(
             session,
             execution,
             worker,
@@ -588,9 +605,8 @@ def _claim_fixed(
             reservation,
             pool,
             now=worker_availability.current_time(session),
-        )
-    ):
-        return _pause(session, "worker_reservation_unavailable")
+        ):
+            return _pause(session, "worker_reservation_unavailable", "reservation_invalid_at_entry")
     if execution.status in {"succeeded", "dead_letter", "cancelled", "expired"}:
         session.rollback()
         return V4ClaimDecision(decision="ACK_NOOP", reason="terminal")
@@ -605,7 +621,7 @@ def _claim_fixed(
     if placement_mode == "paused":
         return _pause(session, "placement_cutover_paused")
     if placement_mode == "reserved" and not requires_reservation:
-        return _pause(session, "worker_reservation_unavailable")
+        return _pause(session, "worker_reservation_unavailable", "placement_requires_reservation")
     from dlr.control.services.worker_stage_capability_v4 import execution_block_reason
 
     blocked = execution_block_reason(session, adapter, execution, lock_credentials=True)
@@ -670,23 +686,28 @@ def _claim_fixed(
         if worker.instance_lease_until is None or worker.instance_lease_until <= now:
             raise domain_error(409, "worker_instance_expired", "Worker instance is no longer valid")
         if not worker_availability.is_effectively_online(worker, now=now):
-            return _pause(session, "worker_not_ready")
+            return _pause(session, "worker_not_ready", "worker_heartbeat_offline")
         if worker_availability.has_unreconciled_v4_attempt(session, worker, now=now):
             return _pause(session, "worker_recovery_unverified")
         return _pause(session, "claim_response_budget_exceeded")
+    if _replay is not None:
+        # Open the stored proposal only after checking the current Worker and business policy.
+        _proposal = _replay()
     fence = max(int(slot.fencing_token) + 1, 1)
     if _proposal is None:
         token, cleanup = generate_token(), generate_token()
         lease_expires_at = now + timedelta(seconds=settings.attempt_lease_seconds)
     else:
-        if (
-            _proposal.attempt_no != attempt_no
-            or _proposal.fencing_token != fence
-            or _proposal.lease_expires_at <= now
-            or type(_proposal.wire_digest) is not bytes
-            or len(_proposal.wire_digest) != 32
+        if _proposal.attempt_no != attempt_no:
+            return _pause(session, "claim_snapshot_changed", "claim_attempt_number_changed")
+        if _proposal.fencing_token != fence:
+            return _pause(session, "claim_snapshot_changed", "claim_fence_changed")
+        if _proposal.lease_expires_at <= now + timedelta(
+            microseconds=V4_LEASE_CLOCK_MARGIN_NS // 1000
         ):
-            return _pause(session, "claim_snapshot_changed")
+            return _pause(session, "claim_snapshot_changed", "claim_lease_within_margin")
+        if type(_proposal.wire_digest) is not bytes or len(_proposal.wire_digest) != 32:
+            return _pause(session, "claim_snapshot_changed", "claim_wire_digest_invalid")
         token, cleanup = _proposal.claim_token, _proposal.cleanup_token
         lease_expires_at = _proposal.lease_expires_at
     attempt = ExecutionAttempt(
@@ -705,31 +726,33 @@ def _claim_fixed(
         status="claimed",
         claimed_at=now,
     )
-    try:
-        candidate = stage_initial_attempt_candidate(
-            session,
-            execution=execution,
-            slot=slot,
-            attempt=attempt,
-            credential=authority.credential,
-            instance_proof=_proof_context.instance_proof,
-            authority=_proof_context.authority,
-            expected_attempt_id=_proposal.attempt_id if _proposal is not None else None,
-        )
-    except AttemptLeaseCandidateError:
-        raise domain_error(
-            409, "attempt_lease_unavailable", "Attempt lease is unavailable"
-        ) from None
-    execution.attempt_count = attempt_no
-    execution.status = "running"
-    execution.worker_id = worker_id
-    execution.started_at = now
-    execution.next_attempt_at = None
-    execution.workspace_cleanup_status = "pending"
-    execution.workspace_cleanup_error_code = None
-    slot.active_attempt_id = attempt.id
-    slot.lease_expires_at = attempt.lease_expires_at
-    slot.fencing_token = fence
+    candidate = None
+    if _replay is None:
+        try:
+            candidate = stage_initial_attempt_candidate(
+                session,
+                execution=execution,
+                slot=slot,
+                attempt=attempt,
+                credential=authority.credential,
+                instance_proof=_proof_context.instance_proof,
+                authority=_proof_context.authority,
+                expected_attempt_id=_proposal.attempt_id if _proposal is not None else None,
+            )
+        except AttemptLeaseCandidateError:
+            raise domain_error(
+                409, "attempt_lease_unavailable", "Attempt lease is unavailable"
+            ) from None
+        execution.attempt_count = attempt_no
+        execution.status = "running"
+        execution.worker_id = worker_id
+        execution.started_at = now
+        execution.next_attempt_at = None
+        execution.workspace_cleanup_status = "pending"
+        execution.workspace_cleanup_error_code = None
+        slot.active_attempt_id = attempt.id
+        slot.lease_expires_at = attempt.lease_expires_at
+        slot.fencing_token = fence
     try:
         payload = _build_payload(session, execution, adapter, worker, attempt, token, cleanup)
     except BusinessCredentialError as error:
@@ -770,7 +793,7 @@ def _claim_fixed(
     ):
         raise domain_error(409, "worker_instance_expired", "Worker instance is no longer valid")
     if not worker_availability.is_effectively_online(worker, now=now):
-        return _pause(session, "worker_not_ready")
+        return _pause(session, "worker_not_ready", "worker_heartbeat_offline")
     if worker_availability.has_unreconciled_v4_attempt(session, worker, now=now):
         return _pause(session, "worker_recovery_unverified")
     if len(wire) > _wire_budget.max_response_bytes:
@@ -778,7 +801,7 @@ def _claim_fixed(
     if _proposal is not None and not hmac.compare_digest(
         hashlib.sha256(wire).digest(), _proposal.wire_digest
     ):
-        return _pause(session, "claim_snapshot_changed")
+        return _pause(session, "claim_snapshot_changed", "claim_wire_digest_mismatch")
     try:
         validate_current_proof(
             session,
@@ -801,10 +824,13 @@ def _claim_fixed(
             pool,
             now=worker_availability.current_time(session),
         ):
-            return _pause(session, "worker_reservation_unavailable")
-        reservation.status = "claimed"
-        reservation.attempt_id = attempt.id
-        reservation.fencing_token = fence
+            return _pause(
+                session, "worker_reservation_unavailable", "reservation_invalid_before_commit"
+            )
+        if _replay is None:
+            reservation.status = "claimed"
+            reservation.attempt_id = attempt.id
+            reservation.fencing_token = fence
     return decision
 
 

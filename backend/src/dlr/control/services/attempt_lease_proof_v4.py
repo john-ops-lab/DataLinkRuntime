@@ -32,7 +32,10 @@ from dlr.common.attempt_lease_proof_wire_v4 import (
 from dlr.common.attempt_lease_proof_wire_v4 import (
     ATTEMPT_PROOF_VERSION as _VERSION,
 )
-from dlr.common.worker_protocol_v4 import INSTANCE_LEASE_SECONDS
+from dlr.common.worker_protocol_v4 import (
+    INSTANCE_LEASE_SECONDS,
+    V4_LEASE_CLOCK_MARGIN_NS,
+)
 from dlr.control.services.worker_lease_proof_v4 import LeaseProofError, _key, _timestamp
 
 
@@ -88,7 +91,7 @@ def _pack(binding: AttemptLeaseProofBinding, observed_us: int) -> bytes:
         guard = _timestamp(binding.guard_until)
         previous = _timestamp(binding.proof_before)
         if (
-            observed_us >= min(nominal, guard, previous)
+            observed_us + V4_LEASE_CLOCK_MARGIN_NS // 1000 >= min(nominal, guard, previous)
             or previous > guard
             or max(nominal, guard) > observed_us + INSTANCE_LEASE_SECONDS * 1_000_000
         ):

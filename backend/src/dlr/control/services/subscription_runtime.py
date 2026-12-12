@@ -555,6 +555,13 @@ class SubscriptionRuntimeManager:
             )
         for subscription_id in ids:
             with self._lock:
+                # A local owner, probe or in-flight start already holds this listener's permit.
+                if (
+                    subscription_id in self._owners
+                    or subscription_id in self._probes
+                    or subscription_id in self._starting
+                ):
+                    continue
                 retry_at = self._retry.get(subscription_id, (0, 0))[1]
             if self._clock() >= retry_at:
                 self.start_once(subscription_id)

@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import BinaryIO, cast
 
-from fastapi import HTTPException
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException
 
 from dlr.common.config import settings
 from dlr.common.managed_input import controlled_input_mount_name as _controlled_input_mount_name

@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import signal
 import socket
@@ -20,19 +21,22 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import Engine
 
 from dlr.common.config import settings
+from dlr.common.worker_protocol_v4 import V4_RESULT_REQUEST_SECONDS
 from dlr.control.schemas.reliable_runtime import AttemptActionBody
 from dlr.control.services import business_credentials_v4 as business_credentials
 from dlr.control.services.attempt_lease_candidates_v4 import AttemptCandidateRef
 from dlr.control.services.claim_child_v4 import _clock, _read_exact, _read_frame, _send_frame
 from dlr.control.services.claim_envelope_v4 import ClaimEnvelope, ClaimEnvelopeUnavailable
+from dlr.control.services.claim_refusal_detail_v4 import CLAIM_FINALIZE_DIAGNOSTIC_DETAILS
 from dlr.control.services.control_process_v4 import ControlProcess
 from dlr.control.services.dispatch import DispatchMessage
 from dlr.control.services.result_preload_v4 import IDLE_SECONDS
+from dlr.control.services.worker_lease_candidates_v4 import validate_current_proof
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +51,161 @@ def _demand_digest(credential: str, attempt_proof: str) -> bytes:
     return hashlib.sha256(credential.encode() + b"\0" + attempt_proof.encode()).digest()
 
 
+def _matches_result_demand(
+    demand: tuple[int, int, bytes] | None, metadata: dict[str, object]
+) -> bool:
+    worker_id, attempt_id = metadata.get("worker_id"), metadata.get("attempt_id")
+    credential, proof = metadata.get("credential"), metadata.get("attempt_proof")
+    return (
+        demand is not None
+        and type(worker_id) is int
+        and type(attempt_id) is int
+        and (worker_id, attempt_id) == demand[:2]
+        and type(credential) is str
+        and type(proof) is str
+        and hmac.compare_digest(demand[2], _demand_digest(credential, proof))
+    )
+
+
 class ClaimUnavailable(Exception):
     """No committed execution authority can be returned for this operation."""
+
+
+# Cross-process diagnostics never include arbitrary child text, proof material or payload.
+_CLAIM_REFUSAL_REASONS = frozenset(
+    {
+        "adapter_slot_busy",
+        "admission_state_invalid",
+        "attempt_slot_invalid",
+        "cache_guard_unavailable",
+        "cache_reclamation_in_progress",
+        "cancel_requested",
+        "claim_response_budget_exceeded",
+        "claim_snapshot_changed",
+        "credentials_budget",
+        "credentials_mode",
+        "credentials_policy",
+        "credentials_snapshot",
+        "credentials_unavailable",
+        "dispatch_generation_not_active",
+        "dispatch_identity_invalid",
+        "execution_not_queued",
+        "execution_unavailable",
+        "future_generation",
+        "placement_cutover_paused",
+        "retry_exhausted",
+        "stale_generation",
+        "terminal",
+        "worker_instance_history_invalid",
+        "worker_not_ready",
+        "worker_recovery_unverified",
+        "worker_reservation_unavailable",
+        "worker_task_capability_unavailable",
+    }
+)
+
+
+@dataclass
+class ClaimFinalizeTrace:
+    request_id: str = field(default_factory=lambda: uuid4().hex)
+    path: str = "unselected"
+    phase: str = "identity"
+    decision: str = "-"
+    reason: str = "-"
+    detail: str = "-"
+    execution_id: int | None = None
+    dispatch_generation: int | None = None
+    current_dispatch_generation: int | None = None
+    pg_pid: int | None = None
+
+    def record_rollback(self, response: dict[str, object]) -> None:
+        decision, reason, detail = (
+            response.get("decision"),
+            response.get("reason"),
+            response.get("detail"),
+        )
+        self.decision = (
+            decision
+            if isinstance(decision, str)
+            and decision in ("ACK_NOOP", "DEFER", "REJECT_DLQ", "PAUSE_CONSUMER")
+            else "unreported"
+        )
+        self.reason = (
+            reason if isinstance(reason, str) and reason in _CLAIM_REFUSAL_REASONS else "unreported"
+        )
+        self.detail = (
+            detail
+            if isinstance(detail, str) and detail in CLAIM_FINALIZE_DIAGNOSTIC_DETAILS
+            else "-"
+        )
+        self.execution_id = _diagnostic_int(response.get("execution_id"))
+        self.dispatch_generation = _diagnostic_int(response.get("dispatch_generation"))
+        self.current_dispatch_generation = _diagnostic_int(
+            response.get("current_dispatch_generation")
+        )
+        self.pg_pid = _diagnostic_int(response.get("pg_pid"))
+
+
+def _diagnostic_int(value: object) -> int | None:
+    return value if type(value) is int and 0 < value < 2**63 else None
+
+
+def _claim_completion(
+    response: dict[str, object],
+    *,
+    state: Literal["candidate", "committed"],
+    worker_id: int,
+    instance_id: UUID,
+    generation: int,
+) -> tuple[AttemptCandidateRef, AttemptActionBody, object, object]:
+    if (
+        set(response)
+        != {
+            "state",
+            "candidate",
+            "action",
+            "execution_timeout_seconds",
+            "result_idle_until",
+        }
+        or response["state"] != state
+    ):
+        raise ClaimUnavailable("Claim unavailable")
+    raw = response["candidate"]
+    if type(raw) is not dict or set(raw) != {
+        "worker_id",
+        "attempt_id",
+        "instance_id",
+        "generation",
+        "fencing_token",
+        "revision",
+        "candidate_id",
+    }:
+        raise ClaimUnavailable("Claim unavailable")
+    candidate = AttemptCandidateRef(
+        raw["worker_id"],
+        raw["attempt_id"],
+        UUID(raw["instance_id"]),
+        raw["generation"],
+        raw["fencing_token"],
+        raw["revision"],
+        UUID(raw["candidate_id"]),
+    )
+    action = AttemptActionBody.model_validate(response["action"])
+    if (
+        candidate.worker_id != worker_id
+        or candidate.instance_id != instance_id
+        or candidate.generation != generation
+        or candidate.attempt_id != action.attempt_id
+        or candidate.fencing_token != action.fencing_token
+        or candidate.revision != 1
+    ):
+        raise ClaimUnavailable("Claim unavailable")
+    return (
+        candidate,
+        action,
+        response["execution_timeout_seconds"],
+        response["result_idle_until"],
+    )
 
 
 @dataclass(eq=False)
@@ -64,6 +221,9 @@ class _Spawn:
     abandoned: bool = False
 
 
+_CHILD_REAP_TIMEOUT_SECONDS = 2.0
+
+
 @dataclass
 class _ChildTransport:
     channel: socket.socket = field(repr=False)
@@ -72,27 +232,39 @@ class _ChildTransport:
     pidfd: int
 
 
-class _WarmResult:
+class _WarmChild:
     """One charged slot, from before spawn through handoff or physical reap."""
 
-    def __init__(self, coordinator: ClaimCoordinator, slot: _ClaimSlot) -> None:
+    def __init__(
+        self,
+        coordinator: ClaimCoordinator,
+        slot: _ClaimSlot,
+        *,
+        kind: Literal["claim", "result"],
+    ) -> None:
         self.coordinator = coordinator
         self.slot = slot
-        # Parent-only hint from a verified start or renewal. It grants no
-        # child or transaction authority and is never sent over the socket.
-        self.demand: tuple[int, int, bytes] | None = None
+        self.kind = kind
+        self.process: ControlProcess | None = None
+        self.module = f"dlr.control.services.{kind}_preload_v4"
         self.allocated = False  # protected by the coordinator allocation lock
         self.condition = threading.Condition()
         self.channel: socket.socket | None = None
         self.transport: _ChildTransport | None = None
         self.idle_until = 0.0
+        self.expired_idle = False
+        # A later verified Start/Renew may request one successor for this child.
+        # The registry lock protects this single, coalesced request.
+        self.refill: tuple[ControlProcess, float] | None = None
         self.transferred = False
         self.cancelled = False
         self.reaped = False
         self.finished = threading.Event()
 
     def run(self, process: ControlProcess) -> None:
-        deadline = _clock() + 5.0
+        self.process = process
+        startup_seconds = 5.0 if self.kind == "claim" else V4_RESULT_REQUEST_SECONDS
+        deadline = _clock() + startup_seconds
         channel = None
         spawn = child = None
         pidfd = None
@@ -100,7 +272,10 @@ class _WarmResult:
             # The launcher publishes or cancels its ticket under this same
             # lock, even when Thread.start raises after a native thread exists.
             with self.coordinator._lock:
-                if self.coordinator._warm is not self:
+                current = (
+                    self.coordinator._claim_warm if self.kind == "claim" else self.coordinator._warm
+                )
+                if current is not self:
                     return
             self.coordinator._check_resources(process)
             space = self.coordinator._address_space
@@ -109,9 +284,7 @@ class _WarmResult:
                     return
                 channel, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 self.channel = channel
-            spawn, child = self.slot._spawn_child(
-                other, deadline, space, module="dlr.control.services.result_preload_v4"
-            )
+            spawn, child = self.slot._spawn_child(other, deadline, space, module=self.module)
             pidfd = os.pidfd_open(child.pid, 0)  # type: ignore[attr-defined, unused-ignore]
             channel.settimeout(deadline - _clock())
             if (
@@ -119,7 +292,7 @@ class _WarmResult:
                 or spawn.thread is None
                 or not spawn.thread.is_alive()
             ):
-                raise ClaimUnavailable("result preload unavailable")
+                raise ClaimUnavailable(f"{self.kind} preload unavailable")
             idle_until = struct.unpack("!d", _read_exact(channel, 8))[0]
             self.coordinator._check_resources(process)
             with self.condition:
@@ -132,8 +305,9 @@ class _WarmResult:
                 while not self.transferred and not self.cancelled:
                     left = self.idle_until - _clock()
                     if left <= 0:
+                        self.expired_idle = True
                         break
-                    self.condition.wait(left)
+                    self.condition.wait(None if math.isinf(left) else left)
                 self.cancelled = not self.transferred
         except Exception:
             pass  # the cold path remains available only after confirmed cleanup
@@ -156,19 +330,24 @@ class _WarmResult:
                     self.condition.notify_all()
                 self.coordinator._warm_finished(self)
 
-    def take(self, deadline: float) -> _ChildTransport | None:
+    def take(self, deadline: float, *, handoff_after: float = 5.0) -> _ChildTransport | None:
+        now = _clock()
+        handoff_deadline = min(deadline, now + handoff_after)
+        # Restarting an unready result child costs the same startup budget; only
+        # a confirmed preload failure may fall back to a cold child.
         with self.condition:
             while not self.finished.is_set() and not self.cancelled:
                 now = _clock()
-                if now >= deadline:
-                    raise ClaimUnavailable("result preload deadline expired")
                 if self.transport is not None:
-                    if now >= self.idle_until or self.transferred:
+                    if now >= deadline or now >= self.idle_until or self.transferred:
                         break
                     self.transferred = True
+                    self.coordinator._warm_finished(self)
                     self.condition.notify_all()
                     return self.transport
-                self.condition.wait(deadline - now)
+                if now >= handoff_deadline:
+                    break
+                self.condition.wait(handoff_deadline - now)
         self.retire(deadline)
         return None
 
@@ -182,22 +361,6 @@ class _WarmResult:
                     self.channel.shutdown(socket.SHUT_RDWR)
             self.condition.notify_all()
 
-    def anticipate_finalize(self, process: ControlProcess, metadata: dict[str, object]) -> None:
-        demand = self.demand  # fixed once _borrow allocates this ticket
-        credential, proof = metadata.get("credential"), metadata.get("attempt_proof")
-        if (
-            demand is not None
-            and metadata.get("operation") == "stage"
-            and (metadata.get("worker_id"), metadata.get("attempt_id")) == demand[:2]
-            and type(credential) is str
-            and type(proof) is str
-            and hmac.compare_digest(demand[2], _demand_digest(credential, proof))
-        ):
-            # The real request now owns the first slot and its pidfd. Only an
-            # independently free second slot can start a new sterile child.
-            self.coordinator._warm_finished(self)
-            self.coordinator.anticipate_result(process)
-
     def retire(self, deadline: float) -> None:
         self.cancel()
         with self.condition:
@@ -205,9 +368,9 @@ class _WarmResult:
                 return
         if not self.finished.wait(max(0.0, deadline - _clock())):
             # A late spawn or unresolved reap still owns the original slot.
-            raise ClaimUnavailable("result preload cleanup unconfirmed")
+            raise ClaimUnavailable(f"{self.kind} preload cleanup unconfirmed")
         if not self.reaped:
-            raise ClaimUnavailable("result preload cleanup unconfirmed")
+            raise ClaimUnavailable(f"{self.kind} preload cleanup unconfirmed")
 
 
 @dataclass(eq=False)
@@ -227,11 +390,75 @@ class _Claim:
     decision: str
     size: int
     configuration: dict[str, object] = field(default_factory=dict, repr=False)
-    state: Literal["streaming", "ready", "finalizing", "closed"] = "streaming"
+    message: DispatchMessage | None = field(default=None, repr=False)
+    state: Literal["streaming", "ready", "recycling", "finalizing", "closed"] = "streaming"
     timer: threading.Timer | None = field(default=None, repr=False)
     owner: _ClaimSlot | None = field(default=None, repr=False)
     allocation: int = 0
     input_cutoff: float | None = None
+
+
+@dataclass(eq=False)
+class _ResultPreparation:
+    request_deadline: float
+    started: float | None
+    path: str = "unselected"
+    phase: str = "authority"
+    transport_started: float | None = None
+    transport_ready: float | None = None
+    ready_started: float | None = None
+    ready_finished: float | None = None
+
+    @staticmethod
+    def sample_clock() -> float | None:
+        # A missing observation must not change slot ownership or abort valid IO.
+        try:
+            return _clock()
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    def wait_ready(self, channel: socket.socket) -> None:
+        self.phase = "child_ready"
+        self.ready_started = self.sample_clock()
+        if _read_frame(channel) != {"state": "ready"}:
+            raise ValueError("result child unavailable")
+        self.ready_finished = self.sample_clock()
+        self.phase = "publish"
+
+    def report(
+        self,
+        metadata: dict[str, object],
+        deadline: float | None,
+        ended: float | None,
+        error: Exception | None = None,
+    ) -> None:
+        def ms_between(start: float | None, end: float | None) -> int | None:
+            if start is None or end is None or not math.isfinite(end - start):
+                return None
+            return round((end - start) * 1000)
+
+        ready_end = self.ready_finished if self.ready_finished is not None else ended
+        transport_end = self.transport_ready if self.transport_ready is not None else ended
+        logger.log(
+            logging.WARNING if error is not None else logging.INFO,
+            "result child preparation %s: operation=%s worker_id=%s attempt_id=%s "
+            "phase=%s remaining_ms=%s elapsed_ms=%s error=%s path=%s request_budget_ms=%s "
+            "effective_budget_ms=%s transport_ms=%s before_ready_ms=%s ready_wait_ms=%s",
+            "failed" if error is not None else "completed",
+            metadata.get("operation"),
+            metadata.get("worker_id"),
+            metadata.get("attempt_id"),
+            self.phase,
+            ms_between(ended, deadline),
+            ms_between(self.started, ended),
+            type(error).__name__ if error is not None else None,
+            self.path,
+            ms_between(self.started, self.request_deadline),
+            ms_between(self.started, deadline),
+            ms_between(self.transport_started, transport_end),
+            ms_between(self.started, self.ready_started),
+            ms_between(self.ready_started, ready_end),
+        )
 
 
 @dataclass(eq=False)
@@ -249,6 +476,7 @@ class _Result:
     pending_finalize: dict[str, object] | None = field(default=None, repr=False)
     pending_stage: dict[str, object] | None = field(default=None, repr=False)
     retention_deadline: float | None = None
+    lifetime_deadline: float = math.inf
     sent: int = 0
     closed: bool = False
     timer: threading.Timer | None = field(default=None, repr=False)
@@ -256,6 +484,7 @@ class _Result:
     allocation: int = 0
     input_active: bool = False
     input_cutoff: float | None = None
+    preparation_path: str = "retained"
 
 
 @dataclass(eq=False)
@@ -333,22 +562,11 @@ class _ClaimSlot:
                 raise
 
     def _notify_idle(self) -> None:
-        if self._coordinator is None:
-            return
-        with self._lock:
-            idle = not (
-                self._current
-                or self._result
-                or self._spawning
-                or self._closing
-                or self._unresolved
-                or self._poisoned
-            )
-            if idle:
-                # Keep the idle facts stable through registry release. The
-                # only nested lock order is slot -> registry; registry callers
-                # release their lock before entering any slot or doing IO.
-                self._coordinator._release_idle(self, self._allocation)
+        if self._coordinator is not None:
+            # Never hold the slot lock while taking the registry lock. The
+            # registry-side release rechecks the idle facts under the single
+            # registry -> slot order used by _borrow.
+            self._coordinator._release_idle(self, self._allocation)
 
     def _spawn_child(
         self,
@@ -361,10 +579,15 @@ class _ClaimSlot:
         """Bound spawn and keep its creator alive while PDEATHSIG is active."""
         if module not in {
             "dlr.control.services.claim_child_v4",
+            "dlr.control.services.claim_preload_v4",
             "dlr.control.services.result_child_v4",
             "dlr.control.services.result_preload_v4",
         }:
             raise ClaimUnavailable("Claim unavailable")
+        preload = module in {
+            "dlr.control.services.claim_preload_v4",
+            "dlr.control.services.result_preload_v4",
+        }
         ticket = _Spawn(child)
 
         def launch() -> None:
@@ -373,7 +596,7 @@ class _ClaimSlot:
                 process = subprocess.Popen(
                     [
                         sys.executable,
-                        *(["-I"] if module.endswith(".result_preload_v4") else []),
+                        *(["-I"] if preload else []),
                         "-m",
                         module,
                         str(child.fileno()),
@@ -382,11 +605,13 @@ class _ClaimSlot:
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=None
+                    if module == "dlr.control.services.result_child_v4"
+                    else subprocess.DEVNULL,
                     close_fds=True,
                     pass_fds=(child.fileno(),),
                     env={}
-                    if module.endswith(".result_preload_v4")
+                    if preload
                     else {
                         name: value
                         for name, value in os.environ.items()
@@ -468,9 +693,11 @@ class _ClaimSlot:
         generation: int,
         credential: str,
         instance_proof: str,
-        message: DispatchMessage,
-        wire_budget: int,
+        message: DispatchMessage | None,
+        wire_budget: int | None,
         request_deadline: float = math.inf,
+        resume_token: str | None = None,
+        warm: _WarmChild | None = None,
     ) -> _Claim:
         with self._lock:
             self._live()
@@ -498,7 +725,14 @@ class _ClaimSlot:
             deadline = min(
                 confirmed_deadline, request_deadline, math.nextafter(_clock() + 25.0, -math.inf)
             )
-            if deadline <= _clock() or type(wire_budget) is not int or not 0 < wire_budget < 2**63:
+            if (
+                deadline <= _clock()
+                or (
+                    resume_token is None
+                    and (type(wire_budget) is not int or not 0 < wire_budget < 2**63)
+                )
+                or (resume_token is not None and (message is not None or wire_budget is not None))
+            ):
                 raise ValueError("Claim unavailable")
             bind = process._sessions.kw.get("bind")
             if not isinstance(bind, Engine):
@@ -507,20 +741,34 @@ class _ClaimSlot:
             if snapshot["worker_v4_claim_child_address_space_bytes"] != address_space_bytes:
                 raise ValueError("Claim unavailable")
             snapshot["database_url"] = bind.url.render_as_string(hide_password=False)
-            channel, child_channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-            channel.settimeout(min(5.0, deadline - _clock()))
-            owned_child = child_channel
-            child_channel = None
-            spawn, child = self._spawn_child(owned_child, deadline, address_space_bytes)
-            pidfd = os.pidfd_open(child.pid, 0)  # type: ignore[attr-defined, unused-ignore]
-            if (
-                _read_exact(channel, 1) != b"R"
-                or spawn.thread is None
-                or not spawn.thread.is_alive()
-            ):
+            prepared = warm.take(deadline) if warm is not None and warm.kind == "claim" else None
+            if prepared is None:
+                channel, child_channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                channel.settimeout(min(5.0, deadline - _clock()))
+                owned_child = child_channel
+                child_channel = None
+                spawn, child = self._spawn_child(owned_child, deadline, address_space_bytes)
+                pidfd = os.pidfd_open(child.pid, 0)  # type: ignore[attr-defined, unused-ignore]
+                if _read_exact(channel, 1) != b"R":
+                    raise ValueError("Claim child unavailable")
+            else:
+                channel, spawn, child, pidfd = (
+                    prepared.channel,
+                    prepared.spawn,
+                    prepared.process,
+                    prepared.pidfd,
+                )
+                channel.settimeout(min(5.0, deadline - _clock()))
+                channel.sendall(b"T")
+                if _read_exact(channel, 1) != b"G":
+                    raise ValueError("Claim child handoff unavailable")
+            if spawn.thread is None or not spawn.thread.is_alive() or child.poll() is not None:
                 raise ValueError("Claim child unavailable")
             self._check_envelope(envelope)
             process.check_authority()
+            token = secrets.token_urlsafe(32)
+            if settings.control_ha_slot is not None:
+                token = settings.control_ha_slot + token[1:]
             _send_frame(
                 channel,
                 {
@@ -534,26 +782,42 @@ class _ClaimSlot:
                     "generation": generation,
                     "credential": credential,
                     "instance_proof": instance_proof,
-                    "dispatch": message.model_dump(mode="json"),
+                    "dispatch": message.model_dump(mode="json") if message is not None else None,
                     "wire_budget": wire_budget,
+                    "proposal_token": token,
+                    "resume_token": resume_token,
                 },
             )
             del control_token
             metadata = _read_frame(channel)
             if (
-                set(metadata) != {"decision", "size"}
+                set(metadata) != {"decision", "size", "proposal_token", "deadline"}
+                or type(metadata["deadline"]) is not float
+                or not _clock() < metadata["deadline"] <= deadline
                 or metadata["decision"]
                 not in {"EXECUTE", "ACK_NOOP", "DEFER", "REJECT_DLQ", "PAUSE_CONSUMER"}
                 or type(metadata["size"]) is not int
-                or not 0 < metadata["size"] <= wire_budget
+                or (
+                    resume_token is None
+                    and (wire_budget is None or not 0 < metadata["size"] <= wire_budget)
+                )
+                or (
+                    resume_token is not None
+                    and (
+                        metadata["size"] != 0
+                        or metadata["decision"] != "EXECUTE"
+                        or metadata["proposal_token"] != resume_token
+                    )
+                )
+                or type(metadata["proposal_token"]) is not str
+                or re.fullmatch(r"[A-Za-z0-9_-]{43}", metadata["proposal_token"]) is None
                 or _clock() >= deadline
             ):
                 raise ValueError("Claim unavailable")
             process.check_authority()
             self._check_envelope(envelope)
-            token = secrets.token_urlsafe(32)
-            if settings.control_ha_slot is not None:
-                token = settings.control_ha_slot + token[1:]
+            deadline = metadata["deadline"]
+            token = metadata["proposal_token"]
             entry = _Claim(
                 child,
                 spawn,
@@ -570,6 +834,8 @@ class _ClaimSlot:
                 metadata["decision"],
                 metadata["size"],
                 configuration=snapshot,
+                message=message,
+                state="ready" if resume_token is not None else "streaming",
                 owner=self,
                 allocation=self._allocation,
             )
@@ -654,9 +920,15 @@ class _ClaimSlot:
         generation: int,
         credential: str,
         instance_proof: str,
+        request_deadline: float = math.inf,
+        confirm_until_ns: int | None = None,
+        trace: ClaimFinalizeTrace | None = None,
     ) -> str:
+        trace = trace or ClaimFinalizeTrace()
+        trace.phase = "slot_liveness"
         with self._lock:
             self._live()
+            trace.phase = "prepared_slot_binding"
             entry = self._current
             if (
                 entry is None
@@ -668,11 +940,21 @@ class _ClaimSlot:
                 or not hmac.compare_digest(entry.credential, credential)
             ):
                 raise ClaimUnavailable("Claim unavailable")
+            trace.phase = "prepared_authority"
             entry.authority.check_authority()
+            trace.phase = "prepared_envelope"
             self._check_envelope(entry.envelope, entry=entry)
             now = _clock()
-            input_cutoff = math.nextafter(now + 5.0, -math.inf)
+            trace.phase = "request_cutoff"
+            input_cutoff = min(math.nextafter(now + 5.0, -math.inf), request_deadline)
             deadline = min(entry.deadline, input_cutoff)
+            if (
+                type(input_cutoff) is not float
+                or not math.isfinite(input_cutoff)
+                or input_cutoff <= now
+            ):
+                raise ClaimUnavailable("Claim unavailable")
+            trace.phase = "prepared_deadline"
             timeout = deadline - now
             if timeout <= 0:
                 raise ClaimUnavailable("Claim unavailable")
@@ -681,80 +963,95 @@ class _ClaimSlot:
             # work. Neither a later GET nor a renewal can restart this clock.
             entry.input_cutoff = input_cutoff
             entry.channel.settimeout(timeout)
-        phase = "child_commit_reply"
+        trace.phase = "child_commit_reply"
         try:
-            _send_frame(
-                entry.channel,
-                {
-                    "op": "finalize",
-                    "instance_proof": instance_proof,
-                    "input_cutoff": input_cutoff,
-                },
-            )
-            response = _read_frame(entry.channel)
-            if (
-                set(response)
-                != {
-                    "state",
-                    "candidate",
-                    "action",
-                    "execution_timeout_seconds",
-                    "result_idle_until",
-                }
-                or response["state"] != "committed"
-            ):
+            command = {
+                "op": "finalize",
+                "instance_proof": instance_proof,
+                "input_cutoff": input_cutoff,
+            }
+            if confirm_until_ns is not None:
+                command["confirm_until_ns"] = confirm_until_ns
+            _send_frame(entry.channel, command)
+            response = _read_frame(entry.channel, deadline=deadline)
+            if response.get("state") == "not_committed":
+                # The child confirmed rollback. Record a bounded reason without
+                # logging private frame fields or changing the Worker's proof contract.
+                trace.record_rollback(response)
+                trace.phase = (
+                    "not_committed_stale_generation"
+                    if response.get("reason") == "stale_generation"
+                    else "not_committed"
+                )
                 raise ClaimUnavailable("Claim unavailable")
-            raw = response["candidate"]
-            if type(raw) is not dict or set(raw) != {
-                "worker_id",
-                "attempt_id",
-                "instance_id",
-                "generation",
-                "fencing_token",
-                "revision",
-                "candidate_id",
-            }:
+            saved: dict[str, object] | None = None
+            recovered = False
+            if response.get("state") == "candidate":
+                saved = response
+                completion = _claim_completion(
+                    response,
+                    state="candidate",
+                    worker_id=worker_id,
+                    instance_id=instance_id,
+                    generation=generation,
+                )
+                try:
+                    response = _read_frame(entry.channel, deadline=deadline)
+                except (OSError, ValueError):
+                    recovered = True
+                else:
+                    committed = _claim_completion(
+                        response,
+                        state="committed",
+                        worker_id=worker_id,
+                        instance_id=instance_id,
+                        generation=generation,
+                    )
+                    if any(
+                        response[name] != saved[name]
+                        for name in (
+                            "candidate",
+                            "action",
+                            "execution_timeout_seconds",
+                            "result_idle_until",
+                        )
+                    ):
+                        raise ClaimUnavailable("Claim unavailable")
+                    completion = committed
+            else:
+                completion = _claim_completion(
+                    response,
+                    state="committed",
+                    worker_id=worker_id,
+                    instance_id=instance_id,
+                    generation=generation,
+                )
+            candidate, action, execution_timeout, idle_until = completion
+            trace.phase = "observe_committed_candidate"
+            if _clock() >= deadline:
                 raise ClaimUnavailable("Claim unavailable")
-            candidate = AttemptCandidateRef(
-                raw["worker_id"],
-                raw["attempt_id"],
-                UUID(raw["instance_id"]),
-                raw["generation"],
-                raw["fencing_token"],
-                raw["revision"],
-                UUID(raw["candidate_id"]),
-            )
-            action = AttemptActionBody.model_validate(response["action"])
-            if (
-                candidate.worker_id != worker_id
-                or candidate.instance_id != instance_id
-                or candidate.generation != generation
-                or candidate.attempt_id != action.attempt_id
-                or candidate.fencing_token != action.fencing_token
-                or candidate.revision != 1
-            ):
-                raise ClaimUnavailable("Claim unavailable")
-            phase = "observe_committed_candidate"
             self._check_envelope(entry.envelope, entry=entry)
             proof = entry.authority.observe_attempt_candidate(
-                candidate, credential, instance_proof, action, claim_deadline=deadline
+                candidate, credential, instance_proof, action, request_deadline=deadline
             )
-            phase = "authority_after_observation"
+            trace.phase = "authority_after_observation"
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
             if _clock() >= deadline:
                 raise ClaimUnavailable("Claim unavailable")
-            phase = "child_handoff"
+            trace.phase = "child_handoff"
             if settings.control_ha_slot is None:
+                if recovered:
+                    raise ClaimUnavailable("Claim transport cleanup unconfirmed")
                 self._retain_result_from_claim(
                     entry,
                     attempt_id=candidate.attempt_id,
-                    execution_timeout=response["execution_timeout_seconds"],
-                    idle_until=response["result_idle_until"],
+                    execution_timeout=execution_timeout,
+                    idle_until=idle_until,
                 )
             elif not self._expire(entry):
                 raise ClaimUnavailable("Claim transport cleanup unconfirmed")
-            phase = "authority_before_response"
+            trace.phase = "authority_before_response"
             entry.authority.check_authority()
             if _clock() >= deadline:
                 raise ClaimUnavailable("Claim unavailable")
@@ -762,7 +1059,11 @@ class _ClaimSlot:
         except BaseException as error:
             if not isinstance(error, Exception):
                 raise
-            logger.warning("Control Claim finalize unavailable: phase=%s", phase)
+            logger.warning(
+                "Control Claim finalize unavailable: phase=%s request_id=%s",
+                trace.phase,
+                trace.request_id,
+            )
             raise ClaimUnavailable("Claim unavailable") from None
         finally:
             self._expire(entry)
@@ -844,14 +1145,14 @@ class _ClaimSlot:
                 if pidfd is None:
                     raise ValueError("child identity unavailable")
                 signal.pidfd_send_signal(pidfd, signal.SIGKILL)  # type: ignore[attr-defined, unused-ignore]
-            process.wait(timeout=2)
+            process.wait(timeout=_CHILD_REAP_TIMEOUT_SECONDS)
             if pidfd is not None:
                 os.close(pidfd)
             if spawn is not None:
                 spawn.release.set()
                 if spawn.thread is None:
                     raise ValueError("child creator unavailable")
-                spawn.thread.join(timeout=2)
+                spawn.thread.join(timeout=_CHILD_REAP_TIMEOUT_SECONDS)
                 if spawn.thread.is_alive():
                     raise ValueError("child creator unavailable")
             return True
@@ -1079,7 +1380,7 @@ class _ClaimSlot:
         *,
         metadata: dict[str, object],
         body_bytes: int,
-        warm: _WarmResult | None = None,
+        warm: _WarmChild | None = None,
         request_deadline: float = math.inf,
     ) -> _Result:
         """Reserve the same single child slot used by Claim and stream a result."""
@@ -1123,6 +1424,8 @@ class _ClaimSlot:
         pidfd = None
         envelope = None
         published = False
+        preparation = _ResultPreparation(request_deadline, _ResultPreparation.sample_clock())
+        deadline: float | None = None
         try:
             process.check_authority()
             address_space = settings.worker_v4_claim_child_address_space_bytes
@@ -1134,11 +1437,11 @@ class _ClaimSlot:
                 raise ValueError("result unavailable")
             envelope = self._open_envelope(child_address_space_bytes=address_space)
             control_instance, control_token, confirmed_deadline = process.claim_child_identity()
-            deadline = min(
+            lifetime_deadline = min(
                 confirmed_deadline,
-                request_deadline,
                 math.nextafter(_clock() + (5.0 if input_only else 25.0), -math.inf),
             )
+            deadline = min(lifetime_deadline, request_deadline)
             if deadline <= _clock():
                 raise ValueError("result unavailable")
             bind = process._sessions.kw.get("bind")
@@ -1148,11 +1451,20 @@ class _ClaimSlot:
             if snapshot["worker_v4_claim_child_address_space_bytes"] != address_space:
                 raise ValueError("result unavailable")
             snapshot["database_url"] = bind.url.render_as_string(hide_password=False)
-            prepared = warm.take(min(deadline, _clock() + 5.0)) if warm is not None else None
+            preparation.phase = "preload_take"
+            preparation.path = "preload_wait" if warm is not None else "cold"
+            prepared = (
+                warm.take(deadline, handoff_after=V4_RESULT_REQUEST_SECONDS)
+                if warm is not None
+                else None
+            )
+            preparation.transport_started = preparation.sample_clock()
             if prepared is None:
+                preparation.phase = "cold_spawn"
+                preparation.path = "cold" if warm is None else "cold_after_preload"
                 self._live()
                 channel, child_channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-                channel.settimeout(min(5.0, deadline - _clock()))
+                channel.settimeout(min(V4_RESULT_REQUEST_SECONDS, deadline - _clock()))
                 owned_child, child_channel = child_channel, None
                 spawn, child = self._spawn_child(
                     owned_child,
@@ -1164,23 +1476,25 @@ class _ClaimSlot:
                 if _read_exact(channel, 1) != b"R":
                     raise ValueError("result child unavailable")
             else:
+                preparation.phase = "preload_transfer"
+                preparation.path = "preload"
                 channel, spawn, child, pidfd = (
                     prepared.channel,
                     prepared.spawn,
                     prepared.process,
                     prepared.pidfd,
                 )
-                channel.settimeout(min(5.0, deadline - _clock()))
+                channel.settimeout(min(V4_RESULT_REQUEST_SECONDS, deadline - _clock()))
                 channel.sendall(b"T")
                 if _read_exact(channel, 1) != b"G":
                     raise ValueError("result child handoff unavailable")
-            channel.settimeout(min(5.0, deadline - _clock()))
+            preparation.transport_ready = preparation.sample_clock()
+            preparation.phase = "configure_child"
+            channel.settimeout(min(V4_RESULT_REQUEST_SECONDS, deadline - _clock()))
             if spawn.thread is None or not spawn.thread.is_alive() or child.poll() is not None:
                 raise ValueError("result child unavailable")
             self._check_envelope(envelope)
             process.check_authority()
-            if prepared is not None and warm is not None:
-                warm.anticipate_finalize(process, metadata)
             _send_frame(
                 channel,
                 {
@@ -1190,11 +1504,15 @@ class _ClaimSlot:
                     "control_token": control_token,
                     "control_deadline": deadline,
                     "body_bytes": body_bytes,
+                    **(
+                        {"idle_until": lifetime_deadline}
+                        if metadata.get("operation") == "stage"
+                        else {}
+                    ),
                 },
             )
             del control_token
-            if _read_frame(channel) != {"state": "ready"}:
-                raise ValueError("result child unavailable")
+            preparation.wait_ready(channel)
             self._check_envelope(envelope)
             process.check_authority()
             entry = _Result(
@@ -1208,9 +1526,11 @@ class _ClaimSlot:
                 body_bytes,
                 metadata=dict(metadata),
                 configuration=snapshot,
+                lifetime_deadline=lifetime_deadline,
                 owner=self,
                 allocation=self._allocation,
                 input_active=input_only,
+                preparation_path=preparation.path,
             )
             with self._lock:
                 self._live()
@@ -1229,10 +1549,12 @@ class _ClaimSlot:
                     self._poison()
                     self.end_result(entry)
                     raise
+            preparation.report(metadata, deadline, preparation.sample_clock())
             return entry
         except BaseException as error:
             if not isinstance(error, Exception):
                 raise
+            preparation.report(metadata, deadline, preparation.sample_clock(), error)
             raise ClaimUnavailable("result unavailable") from None
         finally:
             if child_channel is not None:
@@ -1250,6 +1572,10 @@ class _ClaimSlot:
         self, entry: _Result, metadata: dict[str, object], request_deadline: float
     ) -> _Result:
         """End idle retention with fresh authority; never extend an intent deadline."""
+        preparation = _ResultPreparation(
+            request_deadline, _ResultPreparation.sample_clock(), path="retained"
+        )
+        deadline = None
         try:
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
@@ -1262,7 +1588,7 @@ class _ClaimSlot:
                 raise ValueError("result unavailable")
             control_instance, control_token, confirmed = entry.authority.claim_child_identity()
             entry.deadline = min(entry.deadline, request_deadline)
-            if entry.metadata.get("operation") == "stage" and entry.retention_deadline is not None:
+            if entry.retention_deadline is not None:
                 # The child was only idle while business ran. This operation
                 # gets a fresh, separately confirmed Control deadline, capped
                 # by its original bounded resource lifetime.
@@ -1287,9 +1613,11 @@ class _ClaimSlot:
                     except BaseException:
                         self._poison()
                         raise
-            timeout = min(5.0, entry.deadline - _clock())
+            deadline = entry.deadline
+            timeout = min(V4_RESULT_REQUEST_SECONDS, deadline - _clock())
             if timeout <= 0:
                 raise ValueError("result unavailable")
+            preparation.phase = "configure_child"
             entry.channel.settimeout(timeout)
             _send_frame(
                 entry.channel,
@@ -1300,21 +1628,35 @@ class _ClaimSlot:
                     "control_token": control_token,
                     "control_deadline": entry.deadline,
                     "body_bytes": entry.size,
+                    **(
+                        {
+                            "idle_until": min(
+                                entry.retention_deadline,
+                                entry.lifetime_deadline,
+                            )
+                        }
+                        if metadata.get("operation") == "stage"
+                        and entry.retention_deadline is not None
+                        else {}
+                    ),
                 },
             )
-            if _read_frame(entry.channel) != {"state": "ready"}:
-                raise ValueError("result child unavailable")
+            preparation.wait_ready(entry.channel)
+            entry.preparation_path = preparation.path
             with self._lock:
                 self._live()
                 if self._result is not entry or entry.closed or _clock() >= entry.deadline:
                     raise ValueError("result unavailable")
                 entry.authority.check_authority()
                 self._check_envelope(entry.envelope, entry=entry)
+            preparation.report(metadata, deadline, preparation.sample_clock())
             return entry
         except BaseException as error:
+            failed_at = preparation.sample_clock()
             self.end_result(entry)
             if not isinstance(error, Exception):
                 raise
+            preparation.report(metadata, deadline, failed_at, error)
             raise ClaimUnavailable("result unavailable") from None
 
     def send_result(self, entry: _Result, data: bytes) -> None:
@@ -1330,7 +1672,7 @@ class _ClaimSlot:
                 raise ClaimUnavailable("result unavailable")
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
-            timeout = min(5.0, entry.deadline - _clock())
+            timeout = min(V4_RESULT_REQUEST_SECONDS, entry.deadline - _clock())
             if timeout <= 0:
                 raise ClaimUnavailable("result unavailable")
             entry.channel.settimeout(timeout)
@@ -1348,13 +1690,21 @@ class _ClaimSlot:
                 raise ClaimUnavailable("result unavailable")
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
-            timeout = min(5.0, entry.deadline - _clock())
+            timeout = min(V4_RESULT_REQUEST_SECONDS, entry.deadline - _clock())
             if timeout <= 0:
                 raise ClaimUnavailable("result unavailable")
             entry.channel.settimeout(timeout)
         retained = False
         try:
             response = _read_frame(entry.channel)
+            logger.info(
+                "result coordinator response received: operation=%s worker_id=%s attempt_id=%s "
+                "remaining_ms=%s",
+                entry.metadata.get("operation"),
+                entry.metadata.get("worker_id"),
+                entry.metadata.get("attempt_id"),
+                round((entry.deadline - _clock()) * 1000),
+            )
             entry.authority.check_authority()
             self._check_envelope(entry.envelope, entry=entry)
             if entry.metadata.get("operation") == "stage":
@@ -1362,23 +1712,51 @@ class _ClaimSlot:
                     set(response) != {"intent_id", "result_proof"}
                     or type(response["intent_id"]) is not str
                     or type(response["result_proof"]) is not str
-                    or entry.process.poll() is not None
+                    or (settings.control_ha_slot is None and entry.process.poll() is not None)
                 ):
                     raise ClaimUnavailable("result unavailable")
-                if settings.control_ha_slot is None:
-                    with self._lock:
-                        self._live()
-                        if self._result is not entry or entry.closed or _clock() >= entry.deadline:
-                            raise ClaimUnavailable("result unavailable")
+                recycle = False
+                with self._lock:
+                    self._live()
+                    if self._result is not entry or entry.closed or _clock() >= entry.deadline:
+                        raise ClaimUnavailable("result unavailable")
+                    if settings.control_ha_slot is not None:
+                        recycle = True
+                    else:
                         entry.pending_finalize = {
                             **entry.metadata,
                             "operation": "finalize",
                             "intent_id": response["intent_id"],
                             "result_proof": response["result_proof"],
                         }
+                        entry.retention_deadline = min(
+                            entry.lifetime_deadline,
+                            entry.retention_deadline
+                            if entry.retention_deadline is not None
+                            else math.inf,
+                        )
+                        if (
+                            not math.isfinite(entry.retention_deadline)
+                            or _clock() >= entry.retention_deadline
+                        ):
+                            raise ClaimUnavailable("result unavailable")
+                        if entry.timer is not None:
+                            entry.timer.cancel()
+                        timer = threading.Timer(
+                            max(0.0, entry.retention_deadline - _clock()),
+                            self.end_result,
+                            args=(entry,),
+                        )
+                        timer.daemon = True
+                        entry.timer = timer
+                        try:
+                            timer.start()
+                        except BaseException:
+                            self._poison()
+                            raise
                         self._spawning = False
-                elif _clock() >= entry.deadline or not self.end_result(entry):
-                    raise ClaimUnavailable("result transport cleanup unconfirmed")
+                if recycle and not self.end_result(entry):
+                    raise ClaimUnavailable("result cleanup unavailable")
             elif _clock() >= entry.deadline or not self.end_result(entry):
                 raise ClaimUnavailable("result unavailable")
             entry.authority.check_authority()
@@ -1413,7 +1791,16 @@ class _ClaimSlot:
             entry.envelope.close()
             # A one-shot reader has no retained Attempt interpreter. Its
             # pidfd/reap boundary proves that its file descriptors are gone.
-            return self._discard_unpublished(entry.process, entry.pidfd, entry.spawn)
+            reaped = self._discard_unpublished(entry.process, entry.pidfd, entry.spawn)
+            logger.info(
+                "result coordinator child reaped: operation=%s worker_id=%s "
+                "attempt_id=%s reaped=%s",
+                entry.metadata.get("operation"),
+                entry.metadata.get("worker_id"),
+                entry.metadata.get("attempt_id"),
+                reaped,
+            )
+            return reaped
         except BaseException:
             self._poison()
             with self._lock:
@@ -1492,12 +1879,40 @@ class ClaimCoordinator:
         self._poisoned = threading.Event()
         self._shutdown_failures: list[BaseException] = []
         self._slots = tuple(_ClaimSlot(self) for _ in range(limit))
-        self._warm: _WarmResult | None = None
+        self._warm: _WarmChild | None = None
+        self._claim_warm: _WarmChild | None = None
+        self._result_demand: tuple[int, int, bytes] | None = None
 
     def anticipate_result(
         self, process: ControlProcess, *, observed: tuple[int, int, str, str] | None = None
     ) -> None:
         """Use at most one free slot in response to an observed, active Attempt."""
+        demand = (
+            (observed[0], observed[1], _demand_digest(observed[2], observed[3]))
+            if observed is not None
+            else None
+        )
+        with self._lock:
+            if demand is not None:
+                self._result_demand = demand
+                if self._warm is not None and not self._warm.allocated:
+                    self._warm.refill = (process, _clock() + IDLE_SECONDS)
+            self._anticipate_locked(process, kind="result")
+
+    def _anticipate_observed_result(
+        self, process: ControlProcess, metadata: dict[str, object]
+    ) -> None:
+        with self._lock:
+            if _matches_result_demand(self._result_demand, metadata):
+                self._anticipate_locked(process, kind="result")
+
+    def anticipate_claim(self, process: ControlProcess) -> None:
+        with self._lock:
+            self._anticipate_locked(process, kind="claim")
+
+    def _anticipate_locked(
+        self, process: ControlProcess, *, kind: Literal["claim", "result"]
+    ) -> None:
         if (
             sys.platform != "linux"
             or self._limit != 2
@@ -1505,40 +1920,89 @@ class ClaimCoordinator:
         ):
             return
         try:
-            with self._lock:
-                self._live()
-                demand = (
-                    (observed[0], observed[1], _demand_digest(observed[2], observed[3]))
-                    if observed is not None
-                    else None
-                )
-                if self._warm is not None:
-                    if demand is not None and not self._warm.allocated:
-                        self._warm.demand = demand
-                    return
-                slot = next((item for item in self._slots if item._worker_id is None), None)
-                if slot is None:
-                    return
-                warm = self._warm = _WarmResult(self, slot)
-                warm.demand = demand
-                try:
-                    threading.Thread(
-                        target=warm.run, args=(process,), name="dlr-result-preload", daemon=True
-                    ).start()
-                except BaseException as error:
-                    # run() cannot pass its initial allocation check until
-                    # this lock is released. An uncertain launch owns no PID.
-                    self._warm = None
-                    if not isinstance(error, RuntimeError):
-                        raise
+            self._live()
         except ClaimUnavailable:
-            pass
-
-    def _warm_finished(self, warm: _WarmResult) -> None:
-        with self._lock:
-            if self._warm is warm:
+            return
+        current = self._claim_warm if kind == "claim" else self._warm
+        if current is not None:
+            return
+        reserved = {item.slot for item in (self._warm, self._claim_warm) if item is not None}
+        slot = next(
+            (item for item in self._slots if item._worker_id is None and item not in reserved),
+            None,
+        )
+        if slot is None:
+            return
+        warm = _WarmChild(self, slot, kind=kind)
+        if kind == "claim":
+            self._claim_warm = warm
+        else:
+            self._warm = warm
+        try:
+            threading.Thread(
+                target=warm.run,
+                args=(process,),
+                name=f"dlr-{kind}-preload",
+                daemon=True,
+            ).start()
+        except BaseException as error:
+            # run() cannot pass its initial allocation check until
+            # this lock is released. An uncertain launch owns no PID.
+            if kind == "claim":
+                self._claim_warm = None
+            else:
                 self._warm = None
+            if not isinstance(error, RuntimeError):
+                raise
+
+    def _warm_finished(self, warm: _WarmChild) -> None:
+        process = None
+        demand = None
+        with self._lock:
+            if warm.kind == "claim":
+                if self._claim_warm is warm:
+                    self._claim_warm = None
+            elif self._warm is warm:
+                self._warm = None
+                refill = warm.refill
+                if (
+                    warm.expired_idle
+                    and warm.reaped
+                    and not warm.allocated
+                    and refill is not None
+                    and self._result_demand is not None
+                    and _clock() < refill[1]
+                ):
+                    # Reserve only after physical reap, before another borrower can
+                    # take the slot. The successor starts with no refill request.
+                    self._anticipate_locked(refill[0], kind="result")
+            if warm.process is not None and settings.control_ha_slot is not None:
+                process = warm.process
+                demand = self._result_demand
         warm.slot._notify_idle()
+        if process is None or demand is None:
+            return
+        if not warm.transferred and (
+            not warm.reaped or (warm.kind == "result" and not warm.expired_idle)
+        ):
+            return
+        active = False
+        for slot in self._slots:
+            with slot._lock:
+                result = slot._result
+                active = (
+                    result is not None
+                    and not result.closed
+                    and _clock() < result.deadline
+                    and result.metadata.get("operation") == "stage"
+                    and _matches_result_demand(demand, result.metadata)
+                )
+                if active:
+                    break
+        if active:
+            with self._lock:
+                if self._result_demand == demand:
+                    self._anticipate_locked(process, kind="result")
 
     def _live(self) -> None:
         if (
@@ -1568,35 +2032,81 @@ class ClaimCoordinator:
 
     @contextmanager
     def _borrow(
-        self, worker_id: object, *, existing: bool, result: bool = False, deadline: float = math.inf
-    ) -> Iterator[tuple[_ClaimSlot, _WarmResult | None]]:
+        self,
+        worker_id: object,
+        *,
+        existing: bool,
+        result: bool = False,
+        deadline: float = math.inf,
+        replace: _Claim | None = None,
+    ) -> Iterator[tuple[_ClaimSlot, _WarmChild | None]]:
         if type(worker_id) is not int or not 0 < worker_id < 2**63:
             raise ClaimUnavailable("Claim unavailable")
+        recycle = None
         with self._lock:
             self._live()
-            warm = self._warm
+            warm = self._claim_warm if not result else self._warm
+            warms = tuple(item for item in (self._warm, self._claim_warm) if item is not None)
             attached = None
             slot = next((item for item in self._slots if item._worker_id == worker_id), None)
             if slot is not None:
-                if not existing or (warm is not None and warm.slot is slot and warm.allocated):
-                    raise ClaimCapacityBusy("Control transport busy")
+                if existing:
+                    if any(item.slot is slot and item.allocated for item in warms):
+                        raise ClaimCapacityBusy("Control transport busy")
+                else:
+                    if (
+                        replace is None
+                        or slot._calls
+                        or any(item.slot is slot and item.allocated for item in warms)
+                    ):
+                        raise ClaimCapacityBusy("Control transport busy")
+                    with slot._lock:
+                        if (
+                            slot._closing
+                            or slot._spawning
+                            or slot._result is not None
+                            or slot._current is not replace
+                            or replace.state != "ready"
+                        ):
+                            raise ClaimCapacityBusy("Control transport busy")
+                        # Claim finalize checks this state under the same lock.
+                        replace.state = "recycling"
+                        recycle = replace
             else:
                 free = [item for item in self._slots if item._worker_id is None]
-                if warm is not None and warm.slot in free:
-                    free.remove(warm.slot)
-                    if not warm.allocated and (result or not free):
-                        attached = warm
-                        warm.allocated = True
-                        free.insert(0, warm.slot)
-                slot = next(iter(free), None)
+                if warm is not None and warm.slot in free and not warm.allocated:
+                    attached = warm
+                    warm.allocated = True
+                    slot = warm.slot
+                else:
+                    reserved = {item.slot for item in warms}
+                    slot = next((item for item in free if item not in reserved), None)
+                    if slot is None:
+                        other = next(
+                            (
+                                item
+                                for item in warms
+                                if item is not warm and not item.allocated and item.slot in free
+                            ),
+                            None,
+                        )
+                        if other is not None:
+                            attached = other
+                            other.allocated = True
+                            slot = other.slot
                 if slot is None:
                     raise ClaimCapacityBusy("Control transport busy")
                 slot._worker_id = worker_id
                 slot._allocation += 1
             slot._calls += 1
         try:
-            if attached is not None and not result:
+            if recycle is not None:
+                if not slot._expire(recycle):
+                    raise ClaimUnavailable("Claim unavailable")
+                self._live()
+            if attached is not None and attached.kind != ("result" if result else "claim"):
                 attached.retire(min(deadline, _clock() + 5.0))
+                attached = None
                 self._live()
             yield slot, attached
         finally:
@@ -1626,8 +2136,20 @@ class ClaimCoordinator:
         slot._notify_idle()
 
     def _release_idle(self, slot: _ClaimSlot, allocation: int) -> None:
-        with self._lock:
-            if self._warm is not None and self._warm.slot is slot and self._warm.allocated:
+        with self._lock, slot._lock:
+            if any(
+                item is not None and item.slot is slot and item.allocated
+                for item in (self._warm, self._claim_warm)
+            ):
+                return
+            if (
+                slot._current
+                or slot._result
+                or slot._spawning
+                or slot._closing
+                or slot._unresolved
+                or slot._poisoned
+            ):
                 return
             if slot._allocation == allocation and slot._calls == 0 and not self._poisoned.is_set():
                 slot._worker_id = None
@@ -1646,7 +2168,41 @@ class ClaimCoordinator:
     ) -> _Claim:
         deadline = math.nextafter(_clock() + 25.0, -math.inf)
         self._check_resources(process)
-        with self._borrow(worker_id, existing=False, deadline=deadline) as (slot, _):
+        with self._lock:
+            slot = next((item for item in self._slots if item._worker_id == worker_id), None)
+            replace = None
+            if slot is not None:
+                with slot._lock:
+                    entry = slot._current
+                    if (
+                        entry is None
+                        or entry.state != "ready"
+                        or entry.message != message
+                        or entry.instance_id != instance_id
+                        or entry.generation != generation
+                        or not hmac.compare_digest(entry.credential, credential)
+                    ):
+                        raise ClaimCapacityBusy("Control transport busy")
+                    replace = entry
+        if replace is not None:
+            # Authenticate before retiring any ready child. Re-check its identity
+            # and atomically exclude finalize inside _borrow after releasing DB locks.
+            with process._sessions() as session:
+                fence = process.worker_fence(session)
+                validate_current_proof(
+                    session,
+                    worker_id=worker_id,
+                    credential=credential,
+                    instance_id=instance_id,
+                    generation=generation,
+                    token=instance_proof,
+                    authority=process.worker_proof_authority(session),
+                )
+                fence.check()
+        with self._borrow(worker_id, existing=False, deadline=deadline, replace=replace) as (
+            slot,
+            warm,
+        ):
             return slot.prepare(
                 process,
                 worker_id=worker_id,
@@ -1657,6 +2213,7 @@ class ClaimCoordinator:
                 message=message,
                 wire_budget=wire_budget,
                 request_deadline=deadline,
+                warm=warm,
             )
 
     def stream(self, entry: _Claim) -> Iterator[bytes]:
@@ -1675,14 +2232,59 @@ class ClaimCoordinator:
         generation: int,
         credential: str,
         instance_proof: str,
+        process: ControlProcess | None = None,
+        request_deadline: float = math.inf,
+        confirm_until_ns: int | None = None,
+        trace: ClaimFinalizeTrace | None = None,
     ) -> str:
+        trace = trace or ClaimFinalizeTrace()
+        trace.phase = "select_slot"
         with self._lock:
             self._live()
             slot = next((item for item in self._slots if item._worker_id == worker_id), None)
-            if slot is None:
-                raise ClaimUnavailable("Claim unavailable")
-            slot._calls += 1
-        try:
+            if slot is not None:
+                slot._calls += 1
+        if slot is not None:
+            trace.path = "retained"
+            try:
+                return slot.finalize(
+                    token=token,
+                    worker_id=worker_id,
+                    instance_id=instance_id,
+                    generation=generation,
+                    credential=credential,
+                    instance_proof=instance_proof,
+                    request_deadline=request_deadline,
+                    confirm_until_ns=confirm_until_ns,
+                    trace=trace,
+                )
+            finally:
+                self._return(slot)
+        trace.path = "resume"
+        trace.phase = "resume_process"
+        if process is None:
+            raise ClaimUnavailable("Claim unavailable")
+        deadline = min(math.nextafter(_clock() + 5.0, -math.inf), request_deadline)
+        trace.phase = "resume_resources"
+        self._check_resources(process)
+        trace.phase = "resume_borrow"
+        with self._borrow(worker_id, existing=False, deadline=deadline) as (slot, warm):
+            # The admitted child binds the token to its original Worker, message,
+            # deadline and wire digest. No business payload crosses this channel.
+            trace.phase = "resume_prepare"
+            slot.prepare(
+                process,
+                worker_id=worker_id,
+                instance_id=instance_id,
+                generation=generation,
+                credential=credential,
+                instance_proof=instance_proof,
+                message=None,
+                wire_budget=None,
+                request_deadline=deadline,
+                resume_token=token,
+                warm=warm,
+            )
             return slot.finalize(
                 token=token,
                 worker_id=worker_id,
@@ -1690,25 +2292,44 @@ class ClaimCoordinator:
                 generation=generation,
                 credential=credential,
                 instance_proof=instance_proof,
+                request_deadline=request_deadline,
+                confirm_until_ns=confirm_until_ns,
+                trace=trace,
             )
-        finally:
-            self._return(slot)
 
     def begin_result(
-        self, process: ControlProcess, *, metadata: dict[str, object], body_bytes: int
+        self,
+        process: ControlProcess,
+        *,
+        metadata: dict[str, object],
+        body_bytes: int,
+        request_deadline: float = math.inf,
     ) -> _Result:
-        deadline = math.nextafter(_clock() + 25.0, -math.inf)
+        deadline = min(
+            math.nextafter(_clock() + 25.0, -math.inf),
+            request_deadline,
+        )
         self._check_resources(process)
         with self._borrow(
             metadata.get("worker_id"), existing=True, result=True, deadline=deadline
         ) as (slot, warm):
-            return slot.begin_result(
+            entry = slot.begin_result(
                 process,
                 metadata=metadata,
                 body_bytes=body_bytes,
                 warm=warm,
                 request_deadline=deadline,
             )
+        if settings.control_ha_slot is not None and entry.metadata.get("operation") == "stage":
+            with self._lock:
+                observed = _matches_result_demand(self._result_demand, entry.metadata)
+                claim_warm = self._claim_warm
+                can_retire = observed and claim_warm is not None and not claim_warm.allocated
+            if can_retire:
+                assert claim_warm is not None
+                claim_warm.retire(deadline)
+            self._anticipate_observed_result(process, entry.metadata)
+        return entry
 
     def begin_input(self, process: ControlProcess, *, metadata: dict[str, object]) -> _Input:
         deadline = math.nextafter(_clock() + 5.0, -math.inf)
@@ -1747,11 +2368,10 @@ class ClaimCoordinator:
             response = slot.finish_result(entry)
         finally:
             self._return(slot)
-        if settings.control_ha_slot is not None and entry.metadata.get("operation") == "stage":
-            self.anticipate_result(entry.authority)
-            entry.authority.check_authority()
-            if _clock() >= entry.deadline:
-                raise ClaimUnavailable("result unavailable")
+        if entry.metadata.get("operation") == "finalize":
+            with self._lock:
+                if _matches_result_demand(self._result_demand, entry.metadata):
+                    self._result_demand = None
         return response
 
     def end_result(self, entry: _Result) -> bool:
@@ -1762,6 +2382,10 @@ class ClaimCoordinator:
         try:
             return slot.end_result(entry)
         finally:
+            if entry.metadata.get("operation") == "finalize":
+                with self._lock:
+                    if _matches_result_demand(self._result_demand, entry.metadata):
+                        self._result_demand = None
             self._return(slot)
 
     def close(self) -> None:
@@ -1769,8 +2393,8 @@ class ClaimCoordinator:
         failures: list[BaseException] = []
         closed_slots = []
         with self._lock:
-            warm = self._warm
-        if warm is not None:
+            warms = tuple(item for item in (self._warm, self._claim_warm) if item is not None)
+        for warm in warms:
             try:
                 warm.retire(_clock() + 5.0)
             except BaseException as error:

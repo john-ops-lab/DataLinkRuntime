@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import hashlib
+import logging
 import re
 from uuid import UUID
 
@@ -12,12 +15,14 @@ from fastapi.responses import JSONResponse
 
 from dlr.common.result_intent_proof_wire_v4 import verify_result_intent_proof_signature
 from dlr.common.result_receipt_proof_v4 import verify_result_receipt
+from dlr.common.worker_protocol_v4 import V4_RESULT_REQUEST_US
 from dlr.control.api.worker_claim_v4 import _coordinator
 from dlr.control.api.worker_instance_v4 import _HEADERS, _one_header, _process, _proved_identity
 from dlr.control.services.claim_child_v4 import _clock
 from dlr.control.services.worker_lease_proof_v4 import public_key_bytes
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _error(status: int) -> HTTPException:
@@ -37,6 +42,16 @@ def _uuid_header(request: Request, name: str) -> UUID:
         return parsed
     except ValueError:
         raise _error(422) from None
+
+
+def _result_timeout_us(request: Request) -> int:
+    values = request.headers.getlist("x-dlr-result-timeout-us")
+    if len(values) != 1 or re.fullmatch(r"[1-9][0-9]{0,7}", values[0]) is None:
+        raise _error(422)
+    timeout_us = int(values[0])
+    if timeout_us > V4_RESULT_REQUEST_US:
+        raise _error(422)
+    return timeout_us
 
 
 async def _exchange(
@@ -88,11 +103,47 @@ async def _exchange(
         )
     coordinator = _coordinator(request)
     process = _process(request)
+    started = _clock()
+    timeout_us = _result_timeout_us(request)
+    request_deadline = started + timeout_us / 1_000_000
     entry = None
     stage_confirmed = False
+    request_nonce = receipt_nonce if operation == "finalize" else nonce
+    request_tag = hashlib.sha256(request_nonce.bytes).hexdigest()[:16]
+    ready_ms = sent_ms = returned_ms = None
+    logger.info(
+        "result HTTP accepted: slot=%s operation=%s worker_id=%s attempt_id=%s "
+        "timeout_us=%s request_remaining_ms=%s request_tag=%s",
+        process.ha_slot,
+        operation,
+        worker_id,
+        attempt_id,
+        timeout_us,
+        round(timeout_us / 1000),
+        request_tag,
+    )
     try:
         entry = await run_in_threadpool(
-            coordinator.begin_result, process, metadata=metadata, body_bytes=int(lengths[0])
+            functools.partial(
+                coordinator.begin_result,
+                process,
+                metadata=metadata,
+                body_bytes=int(lengths[0]),
+                request_deadline=request_deadline,
+            )
+        )
+        ready_ms = round((_clock() - started) * 1000)
+        logger.info(
+            "result HTTP child ready: slot=%s operation=%s worker_id=%s attempt_id=%s "
+            "entry_remaining_ms=%s elapsed_ms=%s path=%s request_tag=%s",
+            process.ha_slot,
+            operation,
+            worker_id,
+            attempt_id,
+            round((entry.deadline - _clock()) * 1000),
+            ready_ms,
+            entry.preparation_path,
+            request_tag,
         )
         async with asyncio.timeout(max(0.0, entry.deadline - _clock())):
             async for chunk in request.stream():
@@ -100,7 +151,29 @@ async def _exchange(
                     await run_in_threadpool(
                         coordinator.send_result, entry, chunk[offset : offset + 65_536]
                     )
+            sent_ms = round((_clock() - started) * 1000)
+            logger.info(
+                "result HTTP body sent: slot=%s operation=%s worker_id=%s attempt_id=%s "
+                "remaining_ms=%s elapsed_ms=%s",
+                process.ha_slot,
+                operation,
+                worker_id,
+                attempt_id,
+                round((entry.deadline - _clock()) * 1000),
+                sent_ms,
+            )
             response = await run_in_threadpool(coordinator.finish_result, entry)
+        returned_ms = round((_clock() - started) * 1000)
+        logger.info(
+            "result HTTP child returned: slot=%s operation=%s worker_id=%s attempt_id=%s "
+            "remaining_ms=%s elapsed_ms=%s",
+            process.ha_slot,
+            operation,
+            worker_id,
+            attempt_id,
+            round((entry.deadline - _clock()) * 1000),
+            returned_ms,
+        )
         signing_key = process._deployment.worker_proof_signing_key
         if type(signing_key) is not bytes:
             raise ValueError("result authority unavailable")
@@ -140,12 +213,53 @@ async def _exchange(
         process.check_authority()
         result = JSONResponse(response, headers=_HEADERS)
         stage_confirmed = operation == "stage"
+        logger.info(
+            "result HTTP returning: slot=%s operation=%s worker_id=%s attempt_id=%s "
+            "remaining_ms=%s elapsed_ms=%s request_tag=%s path=%s "
+            "child_ready_ms=%s body_sent_ms=%s child_returned_ms=%s",
+            process.ha_slot,
+            operation,
+            worker_id,
+            attempt_id,
+            round((entry.deadline - _clock()) * 1000),
+            round((_clock() - started) * 1000),
+            request_tag,
+            entry.preparation_path,
+            ready_ms,
+            sent_ms,
+            returned_ms,
+        )
         return result
-    except Exception:  # noqa: BLE001 - body and transaction outcome may be private or unknown
+    except Exception as error:  # noqa: BLE001 - body and transaction outcome may be private or unknown
+        logger.warning(
+            "result HTTP rejected: slot=%s operation=%s worker_id=%s attempt_id=%s "
+            "remaining_ms=%s elapsed_ms=%s error=%s request_tag=%s path=%s "
+            "child_ready_ms=%s body_sent_ms=%s child_returned_ms=%s",
+            process.ha_slot,
+            operation,
+            worker_id,
+            attempt_id,
+            round((request_deadline - _clock()) * 1000),
+            round((_clock() - started) * 1000),
+            type(error).__name__,
+            request_tag,
+            entry.preparation_path if entry is not None else "pending",
+            ready_ms,
+            sent_ms,
+            returned_ms,
+        )
         raise _error(503) from None
     finally:
         if entry is not None and not stage_confirmed:
             await run_in_threadpool(coordinator.end_result, entry)
+            logger.info(
+                "result HTTP ended: slot=%s operation=%s worker_id=%s attempt_id=%s elapsed_ms=%s",
+                process.ha_slot,
+                operation,
+                worker_id,
+                attempt_id,
+                round((_clock() - started) * 1000),
+            )
 
 
 @router.post("/api/workers/{worker_id}/v4/attempts/{attempt_id}/result/stage")

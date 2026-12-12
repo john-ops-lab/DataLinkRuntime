@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import math
 import os
 import select
@@ -27,6 +28,7 @@ from dlr.worker import cgroup_intent_v4, claim_preparation_v4, journal_v4
 from dlr.worker.client import V4Renewal, _v4_lease_clock
 
 _LIMIT = 512
+logger = logging.getLogger("dlr.worker.v4.supervisor")
 
 
 @dataclass(frozen=True)
@@ -240,6 +242,7 @@ class AttemptSupervisor:
         self._stop_requested = threading.Event()
         self._closed = False
         self._terminal: dict[str, object] | None = None
+        self._terminal_acknowledged = False
         self._collected: SupervisorObservation | None = None
         self._probe_state = "unused"
         self._sandbox_launch = sandbox_launch
@@ -255,7 +258,14 @@ class AttemptSupervisor:
         Agent itself is dead or stalled, and never authorizes a receipt.
         """
         try:
-            if self._process.wait() == 0:
+            status = self._process.wait()
+            logger.warning(
+                "fixed Worker supervisor exited: status=%s stop_requested=%s closed=%s",
+                status,
+                self._stop_requested.is_set(),
+                self._closed,
+            )
+            if status == 0:
                 return
             live = self._live
             deadline = time.monotonic() + 2.0
@@ -276,7 +286,26 @@ class AttemptSupervisor:
             return
 
     def alive(self) -> bool:
-        return self._pid == os.getpid() and self._process.poll() is None
+        return (
+            self._pid == os.getpid() and self._process is not None and self._process.poll() is None
+        )
+
+    def _log_helper_unavailable(
+        self, operation: object, phase: str, *, sent: bool | None = None
+    ) -> None:
+        logger.warning(
+            "fixed Worker supervisor helper unavailable: operation=%s phase=%s "
+            "process_status=%s stop_requested=%s closed=%s probe_state=%s "
+            "terminal=%s sent=%s",
+            operation,
+            phase,
+            self._process.poll() if self._process is not None else None,
+            self._stop_requested.is_set(),
+            self._closed,
+            self._probe_state,
+            self._terminal is not None,
+            sent,
+        )
 
     def renew(
         self,
@@ -286,21 +315,28 @@ class AttemptSupervisor:
     ) -> bool:
         """Prepare a renewal, then commit only after local authority advances."""
         if self._pid != os.getpid():
+            self._log_helper_unavailable("renew", "pid")
             return False
+        phase = "precondition"
         with self._lock:
             if (
                 self._pid != os.getpid()
                 or self._closed
                 or self._stop_requested.is_set()
+                or self._process is None
                 or self._process.poll() is not None
             ):
+                self._log_helper_unavailable("renew", "precondition")
                 return False
             try:
                 if not self._live._budget._v4_start_allowed(self._live._prepared.reservation):
                     self.request_stop()
+                    self._log_helper_unavailable("renew", "budget")
                     return False
                 value = _deadline(renewal)
+                phase = "prepare_send"
                 _send(self._sock, {"op": "renew", "deadline": value})
+                phase = "prepare_receive"
                 response = _receive(self._sock)
                 if _is_terminal(response):
                     # The terminal observation belongs to collect, even when
@@ -337,8 +373,10 @@ class AttemptSupervisor:
                         sent = True
 
                 if not send_with_authority(commit_once) or not sent:
+                    self._log_helper_unavailable("renew", "authority", sent=sent)
                     self.request_stop()
                     return False
+                phase = "commit_receive"
                 response = _receive(self._sock)
                 if _is_terminal(response):
                     with self._stop_lock:
@@ -348,13 +386,22 @@ class AttemptSupervisor:
                 if response != {"event": "renewed"}:
                     raise ValueError("unexpected response")
                 return not self._stop_requested.is_set()
-            except Exception:
+            except Exception as error:
+                logger.warning(
+                    "fixed Worker supervisor renewal unavailable: phase=%s error=%s "
+                    "process_status=%s stop_requested=%s",
+                    phase,
+                    type(error).__name__,
+                    self._process.poll() if self._process is not None else None,
+                    self._stop_requested.is_set(),
+                )
                 self._abandon()
                 return False
 
     def prepare_sandbox(self) -> bool:
         """Place the bound sandbox helper behind its still-closed gate."""
         if not self._sandbox_launch or self._preparation_only:
+            self._log_helper_unavailable("sandbox_prepare", "binding")
             return False
         return self._prepare_helper({"op": "sandbox_prepare"}, "sandbox_gated")
 
@@ -379,39 +426,60 @@ class AttemptSupervisor:
 
     def _prepare_helper(self, message: dict[str, object], expected: str) -> bool:
         if self._pid != os.getpid():
+            self._log_helper_unavailable(message.get("op"), "pid")
             return False
         with self._lock:
             if (
                 self._pid != os.getpid()
                 or self._closed
                 or self._stop_requested.is_set()
+                or self._process is None
                 or self._process.poll() is not None
                 or self._probe_state != "unused"
             ):
+                self._log_helper_unavailable(message.get("op"), "precondition")
                 return False
+            phase = "send"
             try:
                 if not self._live._budget._v4_start_allowed(self._live._prepared.reservation):
+                    self._log_helper_unavailable(message.get("op"), "budget")
                     self.request_stop()
                     return False
                 _send(self._sock, message)
+                phase = "receive"
                 response = _receive(self._sock)
                 if _is_terminal(response):
                     self._terminal = response
                     self._stop_requested.set()
+                    self._log_helper_unavailable(message.get("op"), "terminal")
                     return False
                 if response != {"event": expected}:
                     raise ValueError("probe gate unavailable")
                 self._probe_state = "gated"
-                return not self._stop_requested.is_set()
-            except Exception:
+                if self._stop_requested.is_set():
+                    self._log_helper_unavailable(message.get("op"), "gated")
+                    return False
+                return True
+            except Exception as error:
+                logger.warning(
+                    "fixed Worker supervisor helper unavailable: operation=%s phase=%s error=%s "
+                    "process_status=%s stop_requested=%s",
+                    message.get("op"),
+                    phase,
+                    type(error).__name__,
+                    self._process.poll() if self._process is not None else None,
+                    self._stop_requested.is_set(),
+                )
                 self._abandon()
                 return False
 
     def release_sandbox(self, *, send_with_authority: Callable[[Callable[[], None]], bool]) -> bool:
         """Release a sandbox only through the caller's one-shot authority gate."""
         if not self._sandbox_launch or self._preparation_only:
+            self._log_helper_unavailable("sandbox_release", "binding")
             return False
         if not callable(send_with_authority):
+            self._log_helper_unavailable("sandbox_release", "authority")
             self.request_stop()
             return False
         return self._release_helper("sandbox_release", "sandbox_released", send_with_authority)
@@ -455,21 +523,27 @@ class AttemptSupervisor:
         send_with_authority: Callable[[Callable[[], None]], bool] | None,
     ) -> bool:
         if self._pid != os.getpid():
+            self._log_helper_unavailable(operation, "pid")
             return False
         with self._lock:
             if (
                 self._pid != os.getpid()
                 or self._closed
                 or self._stop_requested.is_set()
+                or self._process is None
                 or self._process.poll() is not None
                 or self._probe_state != "gated"
             ):
+                self._log_helper_unavailable(operation, "precondition")
                 return False
+            sent = False
             try:
                 if not self._live._budget._v4_start_allowed(self._live._prepared.reservation):
+                    self._log_helper_unavailable(operation, "budget")
                     self.request_stop()
                     return False
-                sent, active, owner = False, True, threading.get_ident()
+                phase = "authority"
+                active, owner = True, threading.get_ident()
 
                 def send() -> None:
                     nonlocal sent
@@ -487,20 +561,36 @@ class AttemptSupervisor:
                     if send_with_authority is None:
                         send()
                     elif not send_with_authority(send) or not sent:
+                        self._log_helper_unavailable(operation, "authority", sent=sent)
                         self.request_stop()
                         return False
                 finally:
                     active = False
+                phase = "receive"
                 response = _receive(self._sock)
                 if _is_terminal(response):
                     self._terminal = response
                     self._stop_requested.set()
+                    self._log_helper_unavailable(operation, "terminal", sent=sent)
                     return False
                 if response != {"event": expected}:
                     raise ValueError("probe release unavailable")
                 self._probe_state = "released"
-                return not self._stop_requested.is_set()
-            except Exception:
+                if self._stop_requested.is_set():
+                    self._log_helper_unavailable(operation, "released", sent=sent)
+                    return False
+                return True
+            except Exception as error:
+                logger.warning(
+                    "fixed Worker supervisor helper unavailable: operation=%s phase=%s error=%s "
+                    "sent=%s process_status=%s stop_requested=%s",
+                    operation,
+                    phase,
+                    type(error).__name__,
+                    sent,
+                    self._process.poll() if self._process is not None else None,
+                    self._stop_requested.is_set(),
+                )
                 self._abandon()
                 return False
 
@@ -594,8 +684,16 @@ class AttemptSupervisor:
         # No stop can be queued after the acknowledgement.
         with self._stop_lock:
             self._stop_requested.set()
-            _send(self._sock, {"op": "ack_stopped"})
-        if self._process.wait(timeout=max(0.001, end - time.monotonic())) != 0:
+            if not self._terminal_acknowledged:
+                _send(self._sock, {"op": "ack_stopped"})
+                self._terminal_acknowledged = True
+                self._terminal = response
+        try:
+            exit_status = self._process.wait(timeout=max(0.001, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            # The validated terminal survives a short caller observation window.
+            return SupervisorObservation("pending", "supervisor_exit_pending")
+        if exit_status != 0:
             raise ValueError("supervisor exit unverified")
         live = self._live
         with live._mutex:
@@ -711,7 +809,7 @@ def start_supervisor(
                     args,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=None,
                     env={},
                     close_fds=True,
                     pass_fds=descriptors,
@@ -761,6 +859,11 @@ def start_supervisor(
         return SupervisorObservation("observed", "supervisor_started"), handle
     except BaseException as error:
         if started:
+            logger.warning(
+                "fixed Worker supervisor start failed: started=%s error=%s",
+                started,
+                type(error).__name__,
+            )
             # A bootstrap may still be in the Agent cgroup when startup or
             # its final root-lock verification fails. Do not admit another
             # Attempt against an unconfirmed management-process charge.
@@ -819,8 +922,10 @@ def start_sandbox_supervisor(
     started = False
     side_effects_entered = False
     published = False
+    phase = "preflight"
     try:
         recovery_checkpoint_v4.require_startable(staged)
+        phase = "workspace_preflight"
         with workspace._lock:
             with live._mutex:
                 if (
@@ -915,18 +1020,24 @@ def start_sandbox_supervisor(
             )
             workspace._sandbox_mount_expected = not staged.preparation_only
             started = True
+            phase = "supervisor_start"
             observation, supervisor = start_supervisor(
                 live, initial, _sandbox_launch=launch, execution_deadline=execution_deadline
             )
             if supervisor is None:
                 return observation, None, None
+            phase = "sandbox_binding"
             with (
                 live._mutex,
                 live._root_lock.borrow(live._runtime_root, [live._attempt_journal_root]),
             ):
+                phase = "binding_live"
                 _check_live(live)
+                phase = "binding_journal"
                 workspace_live_v4._check_journal(workspace)
+                phase = "binding_workspace"
                 workspace_live_v4._verify_workspace(workspace)
+                phase = "binding_budget"
                 if not live._helper_inflight or not live._budget._v4_start_allowed(
                     live._prepared.reservation
                 ):
@@ -937,6 +1048,20 @@ def start_sandbox_supervisor(
             published = True
             return observation, supervisor, streams
     except BaseException as error:
+        logger.warning(
+            "fixed Worker sandbox start unavailable: phase=%s started=%s supervisor=%s "
+            "error=%s code=%s cause=%s detail=%s process_status=%s",
+            phase,
+            started,
+            supervisor is not None,
+            type(error).__name__,
+            getattr(error, "code", ""),
+            type(error.__cause__).__name__ if error.__cause__ is not None else None,
+            error,
+            supervisor._process.poll()
+            if supervisor is not None and supervisor._process is not None
+            else None,
+        )
         published = False
         if side_effects_entered:
             live._budget._mark_claim_receive_accounting_unknown()

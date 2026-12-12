@@ -1,5 +1,9 @@
 """Administrative Pool revisions and the Wave 2 routing boundary."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -31,8 +35,10 @@ from dlr.control.schemas.worker_pool import (
     RouteSnapshot,
     RouteSource,
 )
-from dlr.control.security import Principal
 from dlr.control.services.adapter import domain_error
+
+if TYPE_CHECKING:
+    from dlr.control.security import Principal
 
 
 def fixed_route(worker_id: int | None) -> FixedRoute | None:

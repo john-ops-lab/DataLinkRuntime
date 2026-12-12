@@ -5,11 +5,15 @@ import secrets as stdlib_secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
-from fastapi import HTTPException
 from sqlalchemy import JSON, delete, func, null, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+if TYPE_CHECKING:
+    from fastapi import HTTPException
 
 from dlr.common.config import settings
 from dlr.control.models import (
@@ -20,6 +24,7 @@ from dlr.control.models import (
     AdapterSchedule,
     AdapterVersion,
     AdapterWebhook,
+    ClaimOperationV4,
     Execution,
     ExecutionAttempt,
     ExecutionIdempotencyRecord,
@@ -61,13 +66,15 @@ def domain_error(
     code: str,
     message: str,
     params: Mapping[str, object] | None = None,
-) -> HTTPException:
+) -> "HTTPException":
     """Build a compatible machine error with optional structured params.
 
     ``message`` remains the legacy fallback for old clients. New clients use
     ``code`` and ``params`` as the stable contract and never branch on text.
     Empty params are omitted so existing response shapes remain compatible.
     """
+    from fastapi import HTTPException
+
     detail: dict[str, object] = {"code": code, "message": message}
     if params:
         detail["params"] = dict(params)
@@ -696,6 +703,7 @@ def _delete_adapter_attempt(
 ) -> tuple[AdapterDeleteResult, int | None] | None:
     """One savepoint owns all history, quota and permanent-delete mutations."""
     from dlr.control.services import managed_input_gc
+    from dlr.control.services.retention import retire_expired_claims
     from dlr.control.services.subscription_delivery import (
         lock_drained_adapter_subscriptions,
         purge_deleted_adapter_history,
@@ -792,6 +800,21 @@ def _delete_adapter_attempt(
             or any(row.status != "completed" or row.completed_at is None for row in requests)
         ):
             raise domain_error(409, "worker_cleanup_pending", "Adapter cleanup is still pending")
+    # RabbitMQ terminal parents are locked by settlement above. The Attempt
+    # delete trigger still requires exact physical cleanup and all mutations
+    # share this deletion transaction.
+    executions = select(Execution.id).where(Execution.adapter_id == adapter.id)
+    retire_expired_claims(session, executions)
+    if (
+        session.scalar(
+            select(ClaimOperationV4.execution_id)
+            .where(ClaimOperationV4.execution_id.in_(executions))
+            .limit(1)
+        )
+        is not None
+    ):
+        raise domain_error(409, "claim_recovery_retained", "Claim recovery window is still open")
+    if finalize_v4:
         # Delete child Attempts while the DB trigger can still inspect their
         # parent, exact v4 completion and original Worker cleanup receipt.
         session.execute(delete(ExecutionAttempt).where(ExecutionAttempt.id.in_(v4_attempts)))
@@ -856,6 +879,11 @@ def finalize_one_v4_adapter_deletion(session: Session, *, after_adapter_id: int 
         WorkerCleanupRequest.v4_identity_id.is_not(None),
     )
     ready = pending.where(WorkerCleanupRequest.status != "completed")
+    retained_claim = (
+        select(ClaimOperationV4.execution_id)
+        .join(Execution, Execution.id == ClaimOperationV4.execution_id)
+        .where(Execution.adapter_id == Adapter.id, ClaimOperationV4.retain_until > func.now())
+    )
     adapter = session.scalar(
         select(Adapter)
         .where(
@@ -863,6 +891,7 @@ def finalize_one_v4_adapter_deletion(session: Session, *, after_adapter_id: int 
             Adapter.archived_at.is_not(None),
             pending.exists(),
             ~ready.exists(),
+            ~retained_claim.exists(),
         )
         .order_by(Adapter.id)
         .with_for_update(skip_locked=True)
@@ -882,7 +911,7 @@ def finalize_one_v4_adapter_deletion(session: Session, *, after_adapter_id: int 
             return adapter_id
         recheck_local_control(session)
         session.commit()
-    except (HTTPException, SQLAlchemyError) as error:
+    except (StarletteHTTPException, SQLAlchemyError) as error:
         session.rollback()
         logger.warning(
             "Adapter %s finalization remains pending (%s)", adapter_id, type(error).__name__

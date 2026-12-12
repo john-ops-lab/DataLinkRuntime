@@ -5,12 +5,14 @@ every big-field contract reported by a Worker, the M3 best-effort progress
 appends and the cursor-paged execution history.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 from collections import Counter
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import delete, exists, select
 from sqlalchemy.exc import IntegrityError
@@ -32,7 +34,6 @@ from dlr.control.schemas.execution import (
     ExecutionResultReport,
     ExecutionSummary,
 )
-from dlr.control.security import Principal
 from dlr.control.services.adapter import domain_error
 from dlr.control.services.execution_cancellation import (
     ExecutionLockTail,
@@ -41,6 +42,9 @@ from dlr.control.services.execution_cancellation import (
     request_cancellation,
 )
 from dlr.control.services.locale import get_system_locale
+
+if TYPE_CHECKING:
+    from dlr.control.security import Principal
 
 logger = logging.getLogger("dlr.control.execution")
 

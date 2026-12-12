@@ -18,6 +18,20 @@ from pathlib import Path
 
 _LIMIT = 512
 _STOP_MARGIN = 0.25
+_RUN_PHASE = "bootstrap"
+_RUN_CAUSE = "unknown"
+
+
+def _trace(phase: str, cause: str | None = None) -> None:
+    global _RUN_PHASE, _RUN_CAUSE
+    _RUN_PHASE = phase
+    if cause is not None:
+        _RUN_CAUSE = cause
+
+
+def _write_diagnostic(value: str) -> None:
+    with suppress(Exception):
+        os.write(2, f"fixed Worker supervisor child: {value}\n".encode("ascii"))
 
 
 @dataclass(frozen=True)
@@ -685,33 +699,41 @@ def _run(
                     stop_reasons.append("execution_cutoff")
 
         while True:
+            _trace("event_loop")
             now = _clock()
             if now < previous or now >= deadline:
+                _trace("event_loop", "deadline")
                 return
             previous = now
             events = poller.poll()
             if any(fd == parent_fd for fd, _ in events):
+                _trace("event_loop", "parent_exit")
                 return
             timer_flags = next((flags for fd, flags in events if fd == timer_fd), 0)
             if timer_flags:
                 if events == [(timer_fd, select.POLLIN)]:
                     note_execution_timer()
+                _trace("event_loop", "timer")
                 return
             if any(
                 fd == sock.fileno() and flags & (select.POLLHUP | select.POLLERR)
                 for fd, flags in events
             ):
+                _trace("event_loop", "ipc_closed")
                 return
             if probe is not None and any(fd == probe.fileno() for fd, _ in events):
                 if launch is None or probe_gated:
+                    _trace("probe_event", "probe_closed")
                     return
                 flags = next(flags for fd, flags in events if fd == probe.fileno())
                 if not flags & select.POLLIN:
+                    _trace("probe_event", "probe_not_readable")
                     return
                 data = probe.recv(32)
                 if launch.go and not build_ready and not run_requested and data == b"BUILD_FAILED":
                     if stop_reasons is not None:
                         stop_reasons.append("toolchain_build_failed")
+                    _trace("probe_event", "build_failed")
                     return
                 if (
                     launch.go
@@ -731,9 +753,12 @@ def _run(
                         code = int(data[5:])
                         if 0 <= code <= 255 and exit_codes is not None:
                             exit_codes.append(code)
+                    _trace("probe_event", "probe_exit")
                     return
+            _trace("ipc_receive")
             message = _receive(sock)
             if message == {"op": "stop"}:
+                _trace("ipc_receive", "stop")
                 return
             if (
                 launch is not None
@@ -757,6 +782,7 @@ def _run(
             ):
                 raise ValueError("business launch forbidden")
             if pending_renewal is not None:
+                _trace("renew_commit")
                 successor, new_deadline = pending_renewal
                 now = _clock()
                 if (
@@ -765,24 +791,28 @@ def _run(
                     or now < previous
                     or now >= deadline
                 ):
+                    _trace("renew_commit", "commit_rejected")
                     return
                 # The Agent has already accepted the signed renewal locally.
                 # Until this exact commit arrived, both old timers remained.
                 _arm(timer_fd, max(0.000000001, new_deadline - _STOP_MARGIN))
                 after_arm = _clock()
                 if after_arm < now or after_arm >= deadline:
+                    _trace("renew_commit", "old_deadline_after_arm")
                     return
                 kill_timer.delete()
                 timers.remove(kill_timer)
                 kill_timer = successor
                 after_delete = _clock()
                 if after_delete < after_arm or after_delete >= deadline:
+                    _trace("renew_commit", "old_deadline_after_delete")
                     return
                 previous, deadline = after_delete, new_deadline
                 pending_renewal = None
                 _send(sock, {"event": "renewed"})
                 continue
             if launch is not None and message == {"op": "sandbox_prepare"}:
+                _trace("sandbox_prepare")
                 if not active or probe is not None:
                     raise ValueError("sandbox unavailable")
                 probe = _probe_spawn(
@@ -798,9 +828,11 @@ def _run(
                 if not _probe_wait_signal(
                     sock, probe, parent_fd, timer_fd, b"GATED", note_execution_timer
                 ):
+                    _trace("sandbox_prepare", "guardian_wait")
                     return
                 now = _clock()
                 if now < previous or now >= deadline:
+                    _trace("sandbox_prepare", "deadline_after_guardian")
                     return
                 previous = now
                 probe_gated = True
@@ -830,10 +862,12 @@ def _run(
                 _send(sock, {"event": "sandbox_gated"})
                 continue
             if launch is not None and message == {"op": "sandbox_release"}:
+                _trace("sandbox_release")
                 if probe is None or not probe_gated:
                     raise ValueError("probe gate unavailable")
                 now = _clock()
                 if now < previous or now >= deadline:
+                    _trace("sandbox_release", "deadline")
                     return
                 previous = now
                 # Timer, parent death or an already-queued stop always wins.
@@ -842,6 +876,7 @@ def _run(
                     if any(fd == sock.fileno() and flags & select.POLLIN for fd, flags in pending):
                         with suppress(Exception):
                             _receive(sock)
+                    _trace("sandbox_release", "competing_event")
                     return
                 if probe.send(b"GO", socket.MSG_DONTWAIT) != 2:
                     raise OSError("probe release failed")
@@ -849,11 +884,13 @@ def _run(
                 if not _probe_wait_signal(
                     sock, probe, parent_fd, timer_fd, b"RUNNING", note_execution_timer
                 ):
+                    _trace("sandbox_release", "running_wait")
                     return
                 _send(sock, {"event": "sandbox_released"})
                 continue
             now = _clock()
             if now < previous or now >= deadline:
+                _trace("renewal", "deadline")
                 return
             if "execution_deadline" in message:
                 candidate = message["execution_deadline"]
@@ -871,6 +908,7 @@ def _run(
             # Keep the old kernel timer armed while installing the successor.
             # A paused supervisor cannot extend its authority merely because
             # its ordinary timerfd event loop is not being scheduled.
+            _trace("renewal", "install_successor")
             successor = _KernelKillTimer(new_deadline)
             timers.append(successor)
             if active:
@@ -884,12 +922,14 @@ def _run(
             # did not expire between the preceding check and the rearm.
             after_arm = _clock()
             if after_arm < now or after_arm >= deadline:
+                _trace("renewal", "old_deadline_after_arm")
                 return
             kill_timer.delete()
             timers.remove(kill_timer)
             kill_timer = successor
             after_delete = _clock()
             if after_delete < after_arm or after_delete >= deadline:
+                _trace("renewal", "old_deadline_after_delete")
                 return
             previous, deadline = after_delete, new_deadline
             _send(sock, {"event": "ready"})
@@ -950,8 +990,13 @@ def main() -> int:
     timers: list[_KernelKillTimer] = []
     exit_codes: list[int] = []
     stop_reasons: list[str] = []
-    with suppress(BaseException):
+    _trace("run")
+    try:
         _run(sock, parent_pid, directory, children, timers, launch, exit_codes, stop_reasons)
+    except BaseException as error:
+        _write_diagnostic(f"phase={_RUN_PHASE} cause=exception error={type(error).__name__}")
+    else:
+        _write_diagnostic(f"phase={_RUN_PHASE} cause={_RUN_CAUSE}")
     settled = True
     for pid in children:
         # Direct children are never reaped before this point, so PID reuse is

@@ -242,6 +242,14 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
                 return "recovery_required"
             if observation.status != "local_empty":
                 if config.recovery_operation is None or sandbox_config is None:
+                    logger.warning(
+                        "fixed Worker recovery deferred: worker_id=%s local_reason=%s "
+                        "operation_configured=%s sandbox_configured=%s",
+                        config.worker_id,
+                        observation.reason,
+                        config.recovery_operation is not None,
+                        sandbox_config is not None,
+                    )
                     return "recovery_required"
                 from dlr.worker import recovery_checkpoint_v4, recovery_execution_v4, sandbox
 
@@ -283,6 +291,11 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
                 phase = "recovery_operation"
                 lookup = recovery_execution_v4.read_operation(
                     recovery_lease, state, config.recovery_operation
+                )
+                logger.info(
+                    "fixed Worker recovery operation matched: worker_id=%s attempt_id=%s",
+                    config.worker_id,
+                    state.prepared["attempt_id"],
                 )
                 phase = "recovery_registration"
                 recovery_lease.register(stop=stop)
@@ -423,9 +436,12 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
                 ):
                     return "recovery_required"
             phase = "credential"
+            renewals = 0
             if recovery_lease is not None:
                 lease = recovery_lease
+                next_heartbeat = time.monotonic() + config.heartbeat_seconds
                 lease.heartbeat(stop=stop)
+                renewals = 1
             else:
                 credential = runtime_credential_v4.load_runtime_credential(
                     config.credential_directory,
@@ -448,6 +464,8 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
             try:
                 phase = "registration"
                 verify_roots()
+                if recovery_lease is None:
+                    next_heartbeat = time.monotonic() + config.heartbeat_seconds
                 # A retry uses the same process identity and original local
                 # deadline. An uncertain registration is never replaced.
                 while not stop.is_set():
@@ -462,6 +480,31 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
                             return "registration_unconfirmed"
                 else:
                     return "stopped"
+
+                def heartbeat_if_due() -> bool:
+                    nonlocal next_heartbeat, phase, renewals
+                    started = time.monotonic()
+                    if stop.is_set() or started < next_heartbeat:
+                        return False
+                    phase = "heartbeat_roots"
+                    verify_roots()
+                    phase = "heartbeat_credential"
+                    current = runtime_credential_v4.load_runtime_credential(
+                        config.credential_directory,
+                        worker_id=config.worker_id,
+                        worker_identity_id=config.worker_identity_id,
+                    )
+                    lease.replace_runtime_credential(current)
+                    phase = "heartbeat_exchange"
+                    covered_until = lease.heartbeat(
+                        stop=stop, _scheduled_tick=(next_heartbeat, config.heartbeat_seconds)
+                    )
+                    next_heartbeat = started + config.heartbeat_seconds
+                    if covered_until is not None:
+                        next_heartbeat = min(next_heartbeat, covered_until)
+                    renewals += 1
+                    return True
+
                 verify_roots()
                 if sandbox_config is not None:
                     from dlr.worker.cache_maintenance_v4 import CacheMaintenance
@@ -484,63 +527,70 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
                         ):
                             raise ValueError("cache volume unavailable")
                         cache = CacheMaintenance(config.cache_root, lease, stop)
-                    phase = "readiness"
-                    lease.report_ready(
-                        flags,
-                        capabilities=mode_capabilities(config.language_mode),
-                        business_credentials=config.business_credentials_mode == "bindings",
-                        managed_files=config.input_mode == "managed_files",
-                        builtin_wheel=config.builtin_wheel_mode == "pure_python",
-                        adapter_cleanup=cache is None,
-                        cache_governance=cache is not None,
-                    )
-                    _report_capacity(config, sandbox_config, receive_limits, lease)
-                    consumer = FixedWorkerConsumer(
-                        broker_file=config.broker_config_file,
-                        lease=lease,
-                        root_lock=root_lock,
-                        runtime_root=config.runtime_root,
-                        attempt_journal_root=config.attempt_journal_root,
-                        sandbox_config=sandbox_config,
-                        budget=budget,
-                        receive_limits=receive_limits,
-                        child_address_space_bytes=config.claim_child_address_space_bytes,
-                        wire_budget=config.claim_wire_budget_bytes,
-                        result_wire_budget=config.result_wire_budget_bytes,
-                        stop=stop,
-                        capabilities=mode_capabilities(config.language_mode),
-                        business_credentials=config.business_credentials_mode == "bindings",
-                        managed_files=config.input_mode == "managed_files",
-                        builtin_wheel=config.builtin_wheel_mode == "pure_python",
-                        check_capacity=config.capacity_signing_key_file is not None,
-                    )
-                    consumer_thread = threading.Thread(
-                        target=consumer.run, name="dlr-v4-broker", daemon=True
-                    )
-                    consumer_thread.start()
-                    phase = "consumer"
-                next_heartbeat = time.monotonic() + config.heartbeat_seconds
+
+                    # Startup work consumes the original lease. Use the same
+                    # checked renewal path at boundaries between its requests.
+                    def continue_startup() -> bool:
+                        heartbeat_if_due()
+                        return not stop.is_set()
+
+                    if continue_startup():
+                        phase = "readiness"
+                        lease.report_ready(
+                            flags,
+                            capabilities=mode_capabilities(config.language_mode),
+                            business_credentials=config.business_credentials_mode == "bindings",
+                            managed_files=config.input_mode == "managed_files",
+                            builtin_wheel=config.builtin_wheel_mode == "pure_python",
+                            adapter_cleanup=cache is None,
+                            cache_governance=cache is not None,
+                        )
+                    if continue_startup():
+                        _report_capacity(config, sandbox_config, receive_limits, lease)
+                    if continue_startup():
+                        consumer = FixedWorkerConsumer(
+                            broker_file=config.broker_config_file,
+                            lease=lease,
+                            root_lock=root_lock,
+                            runtime_root=config.runtime_root,
+                            attempt_journal_root=config.attempt_journal_root,
+                            sandbox_config=sandbox_config,
+                            budget=budget,
+                            receive_limits=receive_limits,
+                            child_address_space_bytes=config.claim_child_address_space_bytes,
+                            wire_budget=config.claim_wire_budget_bytes,
+                            result_wire_budget=config.result_wire_budget_bytes,
+                            stop=stop,
+                            capabilities=mode_capabilities(config.language_mode),
+                            business_credentials=config.business_credentials_mode == "bindings",
+                            managed_files=config.input_mode == "managed_files",
+                            builtin_wheel=config.builtin_wheel_mode == "pure_python",
+                            check_capacity=config.capacity_signing_key_file is not None,
+                        )
+                        consumer_thread = threading.Thread(
+                            target=consumer.run, name="dlr-v4-broker", daemon=True
+                        )
+                        consumer_thread.start()
+                        phase = "consumer"
                 next_cleanup = next_heartbeat
                 while not stop.wait(max(0.0, next_heartbeat - time.monotonic())):
                     started = time.monotonic()
-                    phase = "heartbeat_roots"
-                    verify_roots()
-                    phase = "heartbeat_credential"
-                    current = runtime_credential_v4.load_runtime_credential(
-                        config.credential_directory,
-                        worker_id=config.worker_id,
-                        worker_identity_id=config.worker_identity_id,
-                    )
-                    lease.replace_runtime_credential(current)
-                    phase = "heartbeat_exchange"
-                    lease.heartbeat(stop=stop)
+                    if not heartbeat_if_due():
+                        continue
                     if (
                         sandbox_config is not None
                         and receive_limits is not None
                         and not stop.is_set()
                     ):
                         _report_capacity(config, sandbox_config, receive_limits, lease)
-                    if consumer is not None and started >= next_cleanup and not stop.is_set():
+                    # The first successor still has the registration guard.
+                    # Start advisory maintenance after the next verified successor.
+                    if (
+                        consumer is not None
+                        and renewals >= 2
+                        and started >= next_cleanup
+                        and not stop.is_set()
+                    ):
                         next_cleanup = started + 15.0
                         if cache is not None:
                             phase = "cache_maintenance"
@@ -555,7 +605,6 @@ def run(config: WorkerConfig, stop: threading.Event) -> str:
                                 _retire_local_history(config, root_lock, lease, stop)
                     phase = "heartbeat_roots"
                     verify_roots()
-                    next_heartbeat = started + config.heartbeat_seconds
                 verify_roots()
                 if consumer_thread is not None:
                     consumer_thread.join(timeout=16.0)

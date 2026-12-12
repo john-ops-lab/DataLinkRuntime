@@ -15,8 +15,8 @@ import stat
 import struct
 import sys
 import threading
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -26,11 +26,166 @@ from uuid import UUID, uuid4
 from dlr.common.dispatch_protocol import deserialize_dispatch_message
 from dlr.worker import cgroup_namespace, claim_http_v4, journal_v4, sandbox, workspace
 from dlr.worker.attempt_session_v4 import AttemptLeaseSession
+from dlr.worker.claim_heartbeat_observation_v4 import (
+    ClaimHeartbeatObservation,
+    current_claim_heartbeat,
+)
 from dlr.worker.client import WorkerInstance
 from dlr.worker.lease_clock_v4 import lease_clock
-from dlr.worker.lease_session_v4 import WorkerLeaseSession
+from dlr.worker.lease_session_v4 import WorkerLeaseError, WorkerLeaseSession
 
 logger = logging.getLogger("dlr.worker.v4.claim")
+# The verified instance deadline already includes the signed clock margin.
+# Preserve the original post-Prepare reserve (20 s minus the 5 s transport)
+# even when the tentative exchange starts on a shorter-lived successor.
+_PREPARE_MAX_SECONDS = 5.0
+_POST_PREPARE_RESERVE_SECONDS = 15.0
+_FULL_CLAIM_SECONDS = _POST_PREPARE_RESERVE_SECONDS + _PREPARE_MAX_SECONDS
+
+
+def _prepare_cutoff(deadline: float, started: float, timeout: float) -> float:
+    cutoff = min(deadline - _POST_PREPARE_RESERVE_SECONDS, started + timeout)
+    if not started < cutoff:
+        raise WorkerLeaseError("Claim prepare window unavailable")
+    return cutoff
+
+
+@dataclass(slots=True)
+class _ClaimMarginObservation:
+    step: str = "local_deadline"
+    first_remaining_ms: int | None = None
+    last_remaining_ms: int | None = None
+    last_deadline: float | None = None
+    heartbeat_attempts: int = 0
+    heartbeat_returns: int = 0
+    heartbeat_calls_ms: list[int | None] = field(default_factory=list)
+    heartbeat_observations: list[ClaimHeartbeatObservation] = field(default_factory=list)
+    locked_remaining_ms: int | None = None
+    deadline_changed: bool | None = None
+
+
+def _timing_sample() -> float | None:
+    # Observability must not change the authority or transport decision.
+    with suppress(Exception):
+        return claim_http_v4._clock()
+    return None
+
+
+def _elapsed_ms(start: float | None, end: float | None) -> int | None:
+    if start is None or end is None:
+        return None
+    elapsed = (end - start) * 1000
+    return round(elapsed) if math.isfinite(elapsed) and elapsed >= 0 else None
+
+
+def _refresh_claim_margin(
+    lease: WorkerLeaseSession, stop: threading.Event, trace: _ClaimMarginObservation
+) -> None:
+    if stop.is_set():
+        trace.step = "stopped"
+        raise WorkerLeaseError("Claim authority unavailable")
+    if trace.heartbeat_attempts >= 3:
+        raise WorkerLeaseError("Claim authority unavailable")
+    trace.step = "heartbeat"
+    trace.heartbeat_attempts += 1
+    heartbeat = ClaimHeartbeatObservation()
+    trace.heartbeat_observations.append(heartbeat)
+    call_started = _timing_sample()
+    token = current_claim_heartbeat.set(heartbeat)
+    try:
+        lease.heartbeat(stop=stop, _claim_minimum_remaining=_FULL_CLAIM_SECONDS)
+    finally:
+        current_claim_heartbeat.reset(token)
+        finished = _timing_sample()
+        trace.heartbeat_calls_ms.append(_elapsed_ms(call_started, finished))
+        with suppress(Exception):
+            heartbeat.finish_call(finished)
+    trace.heartbeat_returns += 1
+
+
+@contextmanager
+def _locked_claim_authority(
+    lease: WorkerLeaseSession,
+    stop: threading.Event,
+    trace: _ClaimMarginObservation,
+    reserve: Callable[[], bool],
+) -> Iterator[tuple[float, float] | None]:
+    reserved = False
+    while True:
+        trace.step = "local_deadline"
+        if not lease._same_process():
+            raise WorkerLeaseError("Claim authority unavailable")
+        # A coupled instance/Attempt renewal must finish both legs before any
+        # new Claim takes the proof lock. Never hold this guard across a retry.
+        with lease.renewal_guard(), lease._lock:
+            deadline = lease._verified_deadline_locked()
+            remaining = deadline - claim_http_v4._clock()
+            trace.last_deadline = deadline
+            trace.last_remaining_ms = round(remaining * 1000)
+            if trace.first_remaining_ms is None:
+                trace.first_remaining_ms = trace.last_remaining_ms
+            if stop.is_set():
+                trace.step = "stopped"
+                raise WorkerLeaseError("Claim authority unavailable")
+            trace.step = "margin_after_heartbeats"
+            # The first renewal can still be capped by the incoming proof's
+            # predecessor. Give the next renewal a chance to advance that cap.
+            # After that, allow only a tentative exchange in the time left
+            # above the post-Prepare reserve. Never replace the proof deadline.
+            minimum = (
+                _FULL_CLAIM_SECONDS
+                if trace.heartbeat_returns < 2
+                else _POST_PREPARE_RESERVE_SECONDS
+            )
+            if remaining > minimum:
+                if not reserved:
+                    if not reserve():
+                        yield None
+                        return
+                    reserved = True
+                # Keep the same proof locked from admission through the tentative
+                # response. Local reservation and scheduling still consume real time.
+                trace.step = "locked_deadline"
+                latest = lease._active_deadline()
+                started = lease._require_before(latest)
+                trace.deadline_changed = latest != deadline
+                remaining = latest - started
+                trace.locked_remaining_ms = round(remaining * 1000)
+                if stop.is_set():
+                    trace.step = "stopped"
+                    raise WorkerLeaseError("Claim authority unavailable")
+                if remaining > minimum:
+                    yield latest, started
+                    return
+                trace.step = "locked_margin"
+        # No proof lock or receive-budget lock crosses renewal. heartbeat uses
+        # the normal renewal_guard -> proof lock and shares coupled-renew rules.
+        _refresh_claim_margin(lease, stop, trace)
+
+
+def _finalize_attempt(
+    lease: WorkerLeaseSession,
+    *,
+    stop: threading.Event,
+    proposal: str,
+    attempt_id: int,
+    fencing_token: int,
+    claim_token: str,
+    managed_files: bool = False,
+    claim_deadline: float | None = None,
+) -> AttemptLeaseSession:
+    if stop.is_set() or (claim_deadline is not None and claim_http_v4._clock() >= claim_deadline):
+        raise WorkerLeaseError("Claim authority unavailable")
+    return AttemptLeaseSession.finalize_prepared(
+        lease,
+        proposal=proposal,
+        attempt_id=attempt_id,
+        fencing_token=fencing_token,
+        claim_token=claim_token,
+        managed_files=managed_files,
+        claim_deadline=claim_deadline,
+        stop=stop,
+    )
 
 
 @dataclass(frozen=True)
@@ -72,6 +227,7 @@ class PreparedClaim:
     deadline: float
     business_credentials: bool = False
     managed_files: bool = False
+    json_input: bool = False
     execution_deadline: float | None = None
     input_deadline: float | None = None
     dispatch: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -139,6 +295,7 @@ class ClaimPreparation:
     decision: str | None = None
     retry_after_seconds: int | None = None
     claimed: PreparedClaim | None = field(default=None, repr=False)
+    retry_disposition: bool = False
 
 
 @dataclass(eq=False)
@@ -285,6 +442,48 @@ class ClaimPreparer:
         poller = select.poll()
         poller.register(pidfd, select.POLLIN | select.POLLERR | select.POLLHUP)
         return not poller.poll(0)
+
+    @classmethod
+    def _child_stage(
+        cls,
+        ticket: claim_http_v4._Spawn | None,
+        pidfd: int | None,
+        started: float | None,
+        sampled: float | None,
+    ) -> tuple[str, int | None]:
+        """Read a live, still-owned task child without waiting for or reaping it."""
+        unknown = ("unknown", None)
+        with suppress(Exception):
+            if ticket is None or pidfd is None or ticket.abandoned or ticket.release.is_set():
+                return unknown
+            process = ticket.process
+            if process is None or process.returncode is not None:
+                return unknown
+            pid = process.pid
+            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_bytes()
+            if f"Pid:\t{pid}".encode() not in fdinfo.splitlines():
+                return unknown
+            name = Path(f"/proc/{pid}/comm").read_bytes()
+            match = re.fullmatch(rb"cq([irvohbp])(?:\.([0-9a-f]{1,11}))?\n", name)
+            if match is None or not cls._alive(pidfd):
+                return unknown
+            stage = {
+                b"i": "cold_import",
+                b"r": "ipc_receive",
+                b"v": "request_validation",
+                b"o": "http_open",
+                b"h": "response_headers_received",
+                b"b": "response_validation",
+                b"p": "parent_reply",
+            }[match[1]]
+            if match[2] is None or started is None or sampled is None:
+                return stage, None
+            entered_ms = int(match[2], 16)
+            sample_ms = int(sampled * 1000)
+            if int(started * 1000) <= entered_ms <= sample_ms:
+                return stage, sample_ms - entered_ms
+            # The child may advance between the failure clock sample and this read.
+        return unknown
 
     def _stop_uncommitted(
         self,
@@ -596,7 +795,7 @@ class ClaimPreparer:
             or not 4096 <= result_wire_budget <= child_address_space_bytes
             or type(timeout_seconds) not in (int, float)
             or not math.isfinite(timeout_seconds)
-            or not 0 < timeout_seconds <= 5
+            or not 0 < timeout_seconds <= _PREPARE_MAX_SECONDS
             or not isinstance(stop, threading.Event)
             or stop.is_set()
         ):
@@ -652,6 +851,9 @@ class ClaimPreparer:
         reservation_mutating = False
         transferred = False
         phase = "resource_preflight"
+        message = None
+        margin = _ClaimMarginObservation()
+        spawn_started = ready_received = request_sent = None
         try:
             message = deserialize_dispatch_message(dispatch)
             if message.target_worker_id != lease._worker_id or not lease._same_process():
@@ -694,21 +896,25 @@ class ClaimPreparer:
                 ):
                     raise ValueError("Claim resources unavailable")
 
-            phase = "receive_budget"
-            reservation_mutating = True
-            receive = budget.try_reserve(receive_limits)
-            reservation_mutating = False
-            if receive is None:
-                return ClaimPreparation("blocked", "claim_receive_capacity_unavailable")
+            def reserve_receive() -> bool:
+                nonlocal phase, reservation_mutating, receive
+                phase = "receive_budget"
+                reservation_mutating = True
+                receive = budget.try_reserve(receive_limits)
+                reservation_mutating = False
+                phase = "instance_authority"
+                return receive is not None
+
             phase = "instance_authority"
-            # Renewal replaces the current candidate. Keep its proof stable through
-            # the bounded tentative exchange; release before re-entering lease APIs.
-            with lease._lock:
-                deadline = lease._active_deadline()
-                started = lease._require_before(deadline)
-                io_deadline = min(deadline, started + timeout_seconds)
+            with _locked_claim_authority(lease, stop, margin, reserve_receive) as authority:
+                if authority is None or receive is None:
+                    return ClaimPreparation("blocked", "claim_receive_capacity_unavailable")
+                deadline, started = authority
+                margin.step = "locked_authority_check"
+                io_deadline = _prepare_cutoff(deadline, started, timeout_seconds)
                 claims, proof = lease._claims, lease._proof
                 if claims is None or proof is None or stop.is_set():
+                    margin.step = "locked_missing_proof_or_stopped"
                     raise ValueError("Claim authority unavailable")
                 request = {
                     "base_url": lease._base_url,
@@ -755,6 +961,7 @@ class ClaimPreparer:
                     or key.lower() in {"http_proxy", "https_proxy", "no_proxy", "all_proxy"}
                 }
                 phase = "claim_child"
+                spawn_started = _timing_sample()
                 claim_http_v4._spawn_until(
                     ticket,
                     io_deadline,
@@ -774,22 +981,27 @@ class ClaimPreparer:
                     or not ticket.thread.is_alive()
                 ):
                     raise ValueError("Claim child unavailable")
+                ready_received = _timing_sample()
                 claim_http_v4._send_all(
                     channel,
                     struct.pack("!I", len(encoded)) + encoded,
                     io_deadline,
                     (lease._lost, stop),
                 )
+                request_sent = _timing_sample()
                 del encoded, request
                 phase = "claim_response"
+                margin.step = "response_length"
                 size = struct.unpack(
                     "!I", claim_http_v4._receive(channel, 4, io_deadline, (lease._lost, stop))
                 )[0]
                 if not 0 < size <= 65_536:
                     raise ValueError("Claim response unavailable")
+                margin.step = "response_body"
                 result = json.loads(
                     claim_http_v4._receive(channel, size, io_deadline, (lease._lost, stop))
                 )
+                margin.step = "response_validation"
             check_resources()
             if type(result) is not dict or not lease.is_usable():
                 raise ValueError("Claim response unavailable")
@@ -813,7 +1025,7 @@ class ClaimPreparer:
                     raise ValueError("Claim response unavailable")
                 return ClaimPreparation("decision", reason, decision, retry)
             if (
-                set(result)
+                set(result) - {"json_input"}
                 != {
                     "state",
                     "proposal",
@@ -832,6 +1044,7 @@ class ClaimPreparer:
                     "managed_files",
                 }
                 or result.get("state") != "prepared"
+                or type(result.get("json_input", False)) is not bool
                 or type(result.get("business_credentials")) is not bool
                 or (result["business_credentials"] and not self._business_credentials)
                 or type(result.get("managed_files")) is not bool
@@ -858,6 +1071,11 @@ class ClaimPreparer:
                 or re.fullmatch(r"[0-9a-f]{64}", result["wire_sha256"]) is None
             ):
                 raise ValueError("Claim response unavailable")
+            # A late wakeup or slow validation may consume the remaining
+            # window after the last read. Never journal a late proposal.
+            if claim_http_v4._clock() >= io_deadline:
+                margin.step = "prepare_cutoff"
+                raise WorkerLeaseError("Claim prepare window exhausted")
             phase = "task_profile"
             limits = sandbox.validate_resource_profile(result["resource_profile"], sandbox_config)
             # The receive charge stays held through the result exchange. It
@@ -957,13 +1175,15 @@ class ClaimPreparer:
             if not self._alive(pidfd) or stop.is_set() or not lease.is_usable():
                 raise ValueError("Claim authority unavailable")
             phase = "claim_finalize"
-            finalize_started = claim_http_v4._clock()
-            attempt = AttemptLeaseSession.finalize_prepared(
+            attempt = _finalize_attempt(
                 lease,
+                stop=stop,
                 proposal=result["proposal"],
                 attempt_id=result["attempt_id"],
                 fencing_token=result["fencing_token"],
                 claim_token=result["claim_token"],
+                managed_files=bool(result["managed_files"]),
+                claim_deadline=deadline,
             )
             check_journal()
             check_resources()
@@ -998,19 +1218,71 @@ class ClaimPreparer:
                 dispatch=message.model_dump(mode="json"),
                 business_credentials=result["business_credentials"],
                 managed_files=result["managed_files"],
-                input_deadline=math.nextafter(finalize_started + 5.0, -math.inf)
-                if result["managed_files"]
-                else None,
+                json_input=result.get("json_input", False),
+                input_deadline=attempt._input_deadline,
             )
             self._active = prepared
             transferred = True
             return ClaimPreparation("claimed", "claim_proved", claimed=prepared)
         except BaseException as error:
-            logger.warning(
-                "fixed Worker Claim preparation unavailable: phase=%s error=%s",
-                phase,
-                type(error).__name__,
-            )
+            if message is not None and phase in {"instance_authority", "claim_response"}:
+                io_elapsed_ms = io_remaining_ms = None
+                sampled = None
+                child_stage, child_stage_age_ms = "unknown", None
+                if phase == "claim_response" and margin.step != "response_validation":
+                    # The existing IO clock starts before spawn, and covers the entire
+                    # child exchange. A diagnostic clock failure must not mask this error.
+                    with suppress(Exception):
+                        sampled = claim_http_v4._clock()
+                        io_elapsed_ms = round((sampled - transport_start) * 1000)
+                        io_remaining_ms = round((io_deadline - sampled) * 1000)
+                    child_stage, child_stage_age_ms = self._child_stage(
+                        ticket, pidfd, spawn_started, sampled
+                    )
+                logger.warning(
+                    "fixed Worker Claim preparation unavailable: phase=%s error=%s "
+                    "worker_id=%s message_id=%s execution_id=%s dispatch_generation=%s "
+                    "step=%s first_remaining_ms=%s last_remaining_ms=%s "
+                    "heartbeat_attempts=%s heartbeat_returns=%s locked_remaining_ms=%s "
+                    "deadline_changed=%s child_io_elapsed_ms=%s child_io_remaining_ms=%s "
+                    "heartbeat_calls_ms=%s spawn_to_ready_ms=%s ready_to_request_sent_ms=%s "
+                    "response_length_wait_ms=%s child_stage=%s child_stage_age_ms=%s "
+                    "heartbeat_observations=%s",
+                    phase,
+                    type(error).__name__,
+                    lease._worker_id,
+                    message.message_id,
+                    message.execution_id,
+                    message.dispatch_generation,
+                    margin.step,
+                    margin.first_remaining_ms,
+                    margin.last_remaining_ms,
+                    margin.heartbeat_attempts,
+                    margin.heartbeat_returns,
+                    margin.locked_remaining_ms,
+                    margin.deadline_changed,
+                    io_elapsed_ms,
+                    io_remaining_ms,
+                    ":".join("na" if ms is None else str(ms) for ms in margin.heartbeat_calls_ms)
+                    or "None",
+                    _elapsed_ms(spawn_started, ready_received),
+                    _elapsed_ms(ready_received, request_sent),
+                    _elapsed_ms(request_sent, sampled)
+                    if margin.step == "response_length"
+                    else None,
+                    child_stage,
+                    child_stage_age_ms,
+                    json.dumps(
+                        [item.log_fields() for item in margin.heartbeat_observations],
+                        separators=(",", ":"),
+                    ),
+                )
+            else:
+                logger.warning(
+                    "fixed Worker Claim preparation unavailable: phase=%s error=%s",
+                    phase,
+                    type(error).__name__,
+                )
             if intent_started or reservation_mutating:
                 self._poisoned = True
                 self._retained.append((ticket, pidfd, channel, receive, attempt_reservation))
@@ -1023,7 +1295,13 @@ class ClaimPreparer:
                 return ClaimPreparation("unknown", "claim_responsibility_unresolved")
             if not isinstance(error, Exception):
                 raise
-            return ClaimPreparation("blocked", "claim_preparation_unavailable")
+            # Only these stages precede the durable intent on every path.
+            # prepare() promotes failed child reaping/release to unknown.
+            return ClaimPreparation(
+                "blocked",
+                "claim_preparation_unavailable",
+                retry_disposition=phase in {"instance_authority", "claim_child", "claim_response"},
+            )
         finally:
             if child_channel is not None:
                 child_channel.close()

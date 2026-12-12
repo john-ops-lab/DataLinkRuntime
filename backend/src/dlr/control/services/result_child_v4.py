@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import socket
 import sys
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from dlr.control.services.claim_envelope_v4 import ClaimEnvelope
 
 from dlr.control.services.claim_child_v4 import (
     _clock,
@@ -17,6 +21,8 @@ from dlr.control.services.claim_child_v4 import (
     _restrict,
     _send_frame,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -46,14 +52,21 @@ def _run(
     address_space_bytes: int,
     *,
     _finalize_binding: dict[str, object] | None = None,
+    _finalize_idle_deadline: float | None = None,
     _stage_binding: dict[str, object] | None = None,
     _idle_deadline: float | None = None,
     _input_cutoff: float | None = None,
     _first_request: dict[str, Any] | None = None,
+    _envelope: ClaimEnvelope | None = None,
 ) -> None:
     from dlr.control.services.claim_envelope_v4 import ClaimEnvelope
 
-    envelope = ClaimEnvelope.open(child_address_space_bytes=address_space_bytes)
+    envelope = (
+        _envelope
+        if _envelope is not None
+        else ClaimEnvelope.open(child_address_space_bytes=address_space_bytes)
+    )
+    request: dict[str, Any] = {}
     try:
         input_requests = 0
         input_artifacts: set[int] = set()
@@ -64,10 +77,11 @@ def _run(
                     raise ValueError("result lifetime unavailable")
                 channel.settimeout(remaining_idle)
             if _finalize_binding is not None:
-                bound_deadline = _finalize_binding["control_deadline"]
-                if not isinstance(bound_deadline, (int, float)):
+                if type(_finalize_idle_deadline) is not float or not math.isfinite(
+                    _finalize_idle_deadline
+                ):
                     raise ValueError("result authority unavailable")
-                remaining = float(bound_deadline) - _clock()
+                remaining = _finalize_idle_deadline - _clock()
                 if remaining <= 0:
                     raise ValueError("result authority unavailable")
                 channel.settimeout(remaining)
@@ -150,11 +164,8 @@ def _run(
         from dlr.control.schemas.reliable_runtime import AttemptResultBody
         from dlr.control.services.attempt_result_finalize_v4 import (
             ResultControlFence,
-            ResultFinalizeRejected,
-            ResultFinalizeUnknown,
             _control_authority,
-            finalize_unconfirmed_result_from_token,
-            observe_committed_result_from_token,
+            finalize_or_observe_result_from_token,
         )
         from dlr.control.services.attempt_result_intent_v4 import (
             ResultIntentContext,
@@ -211,6 +222,15 @@ def _run(
         if action.attempt_id != request["attempt_id"]:
             raise ValueError("result unavailable")
         local_check()
+        logger.info(
+            "result child request parsed: operation=%s worker_id=%s attempt_id=%s "
+            "remaining_ms=%s body_bytes=%s",
+            operation,
+            request["worker_id"],
+            request["attempt_id"],
+            round((deadline - _clock()) * 1000),
+            size,
+        )
 
         def context_for(authority: ProofAuthority) -> ResultIntentContext:
             return ResultIntentContext(
@@ -232,6 +252,12 @@ def _run(
                 ref = stage_result_intent(session, context, max_body_bytes=address_space_bytes)
                 gate.check()
                 session.commit()
+                logger.info(
+                    "result child stage committed: worker_id=%s attempt_id=%s remaining_ms=%s",
+                    request["worker_id"],
+                    request["attempt_id"],
+                    round((deadline - _clock()) * 1000),
+                )
                 local_check()
         else:
             # Decode the already-signed intent using the trusted local key.
@@ -275,35 +301,48 @@ def _run(
                 raise ValueError("result proof unavailable")
             local_check()
             _send_frame(channel, {"intent_id": str(ref.intent_id), "result_proof": proof.token})
+            if config.settings.control_ha_slot is not None:
+                return
             # Exactly one follow-up for this signed intent, in the same finite
             # envelope and before the original deadline. Never retain business
             # data or reuse the interpreter for another task or another stage.
             binding = {
-                **request,
-                "operation": "finalize",
-                "intent_id": str(ref.intent_id),
-                "result_proof": proof.token,
+                name: value
+                for name, value in request.items()
+                if name not in {"control_deadline", "idle_until"}
             }
+            binding.update(
+                operation="finalize", intent_id=str(ref.intent_id), result_proof=proof.token
+            )
+            finalize_idle_deadline = request.get("idle_until", _idle_deadline)
+            if (
+                isinstance(finalize_idle_deadline, bool)
+                or not isinstance(finalize_idle_deadline, (int, float))
+                or not math.isfinite(finalize_idle_deadline)
+                or finalize_idle_deadline < deadline
+            ):
+                raise ValueError("result lifetime unavailable")
             del action, context, context_for, proof, ref, request
-            _run(channel, address_space_bytes, _finalize_binding=binding)
+            _run(
+                channel,
+                address_space_bytes,
+                _finalize_binding=binding,
+                _finalize_idle_deadline=float(finalize_idle_deadline),
+            )
             return
         result_proof = request["result_proof"]
         receipt_nonce = _uuid(request["receipt_nonce"])
         if type(result_proof) is not str or receipt_nonce == observation_nonce:
             raise ValueError("result proof unavailable")
-        # A retry may find the exact finalization already committed. Only the
-        # independent receipt observer below can distinguish that from failure.
-        with suppress(ResultFinalizeUnknown, ResultFinalizeRejected):
-            finalize_unconfirmed_result_from_token(
-                db.SessionLocal,
-                context,
-                ref,
-                result_proof,
-                observation_nonce=observation_nonce,
-                control=control,
-                max_body_bytes=address_space_bytes,
-            )
-        receipt = observe_committed_result_from_token(
+        # A retry first looks up the exact committed finalization. Only a
+        # separately observed uncommitted intent may enter the mutation path.
+        logger.info(
+            "result child result lookup started: worker_id=%s attempt_id=%s remaining_ms=%s",
+            request["worker_id"],
+            request["attempt_id"],
+            round((deadline - _clock()) * 1000),
+        )
+        receipt = finalize_or_observe_result_from_token(
             db.SessionLocal,
             context,
             ref,
@@ -316,12 +355,34 @@ def _run(
         if receipt.token is None:
             raise ValueError("result receipt unavailable")
         local_check()
+        logger.info(
+            "result child receipt ready: worker_id=%s attempt_id=%s remaining_ms=%s",
+            request["worker_id"],
+            request["attempt_id"],
+            round((deadline - _clock()) * 1000),
+        )
         _send_frame(channel, {"result_receipt": receipt.token})
+        logger.info(
+            "result child response sent: worker_id=%s attempt_id=%s remaining_ms=%s",
+            request["worker_id"],
+            request["attempt_id"],
+            round((deadline - _clock()) * 1000),
+        )
+    except Exception as error:
+        logger.warning(
+            "result child rejected: operation=%s worker_id=%s attempt_id=%s error=%s",
+            request.get("operation"),
+            request.get("worker_id"),
+            request.get("attempt_id"),
+            type(error).__name__,
+        )
+        raise
     finally:
         envelope.close()
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO)
     try:
         if sys.platform != "linux" or len(sys.argv) != 4:
             raise ValueError("result process unavailable")
