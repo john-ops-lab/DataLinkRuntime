@@ -34,7 +34,7 @@ and pins later runs to the latest saved content.
 
 ### 2.1 Template Gallery and Recipe Instantiation
 
-Template Gallery offers 5 themes and 17 scenarios. The default All tab searches across categories; vendor, type, protocol, and language filters narrow the results. Vendor templates use vendor logos. Each scenario offers its supported languages without requiring all three languages.
+Template Gallery offers 5 themes and 17 scenarios. The default All tab searches across categories; vendor, type, protocol, and language filters narrow the results. Vendor templates use vendor logos. Each scenario lists the languages it supports.
 
 ```text
 Template Gallery → choose a scenario and language → name and copy → edit the new Adapter → check or change configuration → save → run
@@ -165,20 +165,17 @@ bin, but the current product offers no recycle bin entry.
 
 ## 9. Runtime Contract
 
-The five runtimes share this calling convention.
+Each invocation receives the runtime context and input, then returns the adapter output. Entry points are case-sensitive.
 
-```text
-Input → handle(context, input) → Output
-```
+| Language | Entry point |
+| --- | --- |
+| Python | `def handle(context, input)` |
+| JavaScript | `export async function handle(context, input)` |
+| TypeScript | `export function handle(context: Context, input: unknown)` |
+| Java | `handle(Context context, Object input)` on the `Adapter` class |
+| Go | `func Handle(ctx *Context, input any) (any, error)` |
 
-- Python: `def handle(context, input)`;
-- JavaScript: `export async function handle(context, input)`;
-- TypeScript uses `export function handle(context: Context, input: unknown)`.
-- Go uses `func Handle(ctx *Context, input any) (any, error)`.
-- Java: a fixed `Adapter` class with `handle(Context context, Object input)`;
-- `context.config` provides non-sensitive run parameters;
-- `context.secrets.get(key)` provides bound credentials;
-- `context.logger` emits live logs.
+Python, JavaScript, TypeScript and Java expose non-sensitive parameters through `context.config`, bound credentials through `context.secrets.get(key)` and live logging through `context.logger`. Go uses `ctx.Config`, `ctx.Secrets.Get(key)` and `ctx.Logger`, respectively.
 
 The sole execution path uses `queued / running / retry_wait / dead_letter` and the
 existing terminal states. The default v3 Worker ACKs after the durable Control Claim commits and
@@ -200,8 +197,9 @@ The AI Assistant can read the current Working Copy and minimal non-sensitive con
 return a complete Candidate and provide a Diff. One-request attachments support PDF,
 DOCX, XLS, XLSX, text, code, and supported images. Spreadsheet extraction is bounded
 and in-memory; it never evaluates formulas, macros, or external links. Current Managed
-Input contributes only ordered safe labels and the three-language
-`context.input_files` / `context.inputFiles` contract: AI never reads its Blob and
+Input contributes only ordered safe labels and language-specific file access guidance.
+Worker code uses `context.input_files` (Python), `context.inputFiles` (JavaScript, TypeScript and Java)
+or `ctx.InputFiles` (Go). The assistant never reads the stored Blob and
 must not claim to know content that was not separately attached. Apply only updates
 the browser Working Copy; it does not save, run, or modify Credential true values or
 run state.

@@ -242,7 +242,7 @@ SDK `callApi` 尚不能证明原始传输响应受字节上限约束，因此输
 
 Issue #166 移除保存会话路由和 Assist durable 字段，后者按严格 schema 拒绝为 422。浏览器仅持有内存消息及冻结轮次，不读取或写入聊天持久化存储；刷新与账号/Adapter 范围变化清空临时状态，迟到结果由 request generation/scope fencing 拒绝。0046 仅退役 `ai_conversations` 和 `ai_conversation_messages`，不改变工具审计或业务表；升级要求见下方迁移说明。
 
-一次性附件中的 XLSX 仅打开受限 ZIP/XML member，XLS 仅通过固定版本 `xlrd` 的内存入口读取 BIFF 单元格；两者复用附件大小、膨胀率、字符和解析超时预算，不执行公式、宏或外部关系。当前 `managed_files` 只通过数据库窄投影向 Prompt 增加按 ordinal 排序的公开标签和三语言 Context 文件 API，不读取 ArtifactStore、不创建 Lease，也不暴露 Artifact ID、storage key、路径、Token 或文件内容。
+一次性附件中的 XLSX 仅打开受限 ZIP/XML member，XLS 仅通过固定版本 `xlrd` 的内存入口读取 BIFF 单元格；两者复用附件大小、膨胀率、字符和解析超时预算，不执行公式、宏或外部关系。当前 `managed_files` 只通过数据库窄投影向 Prompt 增加按 ordinal 排序的公开标签和对应语言的文件访问指引（Python 使用 `context.input_files`，JavaScript、TypeScript 和 Java 使用 `context.inputFiles`，Go 使用 `ctx.InputFiles`），不读取 ArtifactStore、不创建 Lease，也不暴露 Artifact ID、storage key、路径、Token 或文件内容。
 
 Candidate Apply 只改浏览器 Working Copy；stale Candidate 需要再次明确确认。Credential 真值、平台 Token、Provider reasoning、Prompt 与原始 Response 不进入普通日志或持久化。
 

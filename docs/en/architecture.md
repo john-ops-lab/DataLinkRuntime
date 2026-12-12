@@ -297,8 +297,9 @@ For one-request attachments, XLSX opens only bounded ZIP/XML members and XLS use
 pinned `xlrd` in-memory BIFF entry point. Both reuse file, inflation, character, and
 parse-time budgets and never execute formulas, macros, or external relationships.
 Current `managed_files` contributes only an ordinal-ordered narrow database projection
-and the three-language Context file API; it never reads ArtifactStore, creates a Lease,
-or exposes Artifact IDs, storage keys, paths, Tokens, or file contents.
+and file access guidance for `context.input_files` (Python), `context.inputFiles` (JavaScript,
+TypeScript and Java) or `ctx.InputFiles` (Go). This step never reads ArtifactStore,
+creates a Lease or exposes Artifact IDs, storage keys, paths, Tokens or file contents.
 
 Candidate Apply only changes the browser Working Copy; a stale Candidate needs
 explicit re-confirmation. Credential true values, platform Tokens, Provider

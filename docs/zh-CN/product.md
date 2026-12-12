@@ -145,20 +145,17 @@ Webhook Clone 可以与源 Adapter 使用相同 path，但同一时刻只有一�
 
 ## 9. Runtime Contract
 
-五种语言共享以下调用模型。
+每次调用都接收运行上下文和输入，返回适配器的输出。入口名称和大小写随语言而异。
 
-```text
-Input → handle(context, input) → Output
-```
+| 语言 | 入口 |
+| --- | --- |
+| Python | `def handle(context, input)` |
+| JavaScript | `export async function handle(context, input)` |
+| TypeScript | `export function handle(context: Context, input: unknown)` |
+| Java | `Adapter` 类的 `handle(Context context, Object input)` |
+| Go | `func Handle(ctx *Context, input any) (any, error)` |
 
-- Python：`def handle(context, input)`；
-- JavaScript：`export async function handle(context, input)`；
-- TypeScript 使用 `export function handle(context: Context, input: unknown)`。
-- Go 使用 `func Handle(ctx *Context, input any) (any, error)`。
-- Java：固定 `Adapter` 类与 `handle(Context context, Object input)`；
-- `context.config` 提供非敏感运行参数；
-- `context.secrets.get(key)` 提供绑定凭据；
-- `context.logger` 输出实时日志。
+Python、JavaScript、TypeScript 和 Java 通过 `context.config` 读取非敏感参数，通过 `context.secrets.get(key)` 读取绑定凭据，通过 `context.logger` 输出实时日志。Go 对应的入口是 `ctx.Config`、`ctx.Secrets.Get(key)` 和 `ctx.Logger`。
 
 唯一执行链路的状态包括 `queued / running / retry_wait / succeeded / dead_letter / cancelled / expired`。
 默认 v3 Worker 在 Control durable Claim commit 和私有 journal 原子落盘后 ACK，再进入资源
@@ -169,7 +166,7 @@ Task Starter Code 输出“任务开始 / 任务结束”；Webhook Starter Code
 
 ## 10. AI Assistant 边界
 
-AI Assistant 可以读取当前 Working Copy 和最小非敏感上下文，返回完整 Candidate 并提供 Diff。一次性附件支持 PDF、DOCX、XLS、XLSX、文本、代码与受支持图片；表格只在内存中读取有界单元格显示值，不执行公式、宏或外链。当前 Managed Input 只向 AI 暴露排序后的文件名、类型等安全标签和三语言 `context.input_files` / `context.inputFiles` 指引，AI 不读取 Blob，也不得声称看见未作为附件上传的文件内容。Apply 只更新浏览器 Working Copy，不保存、不运行、不修改 Credential 真值或运行状态。
+AI Assistant 可以读取当前 Working Copy 和最小非敏感上下文，返回完整 Candidate 并提供 Diff。一次性附件支持 PDF、DOCX、XLS、XLSX、文本、代码与受支持图片；表格只在内存中读取有界单元格显示值，不执行公式、宏或外链。当前 Managed Input 只向 AI 暴露排序后的文件名、类型等安全标签和对应语言的文件访问指引。Worker 通过 `context.input_files`（Python）、`context.inputFiles`（JavaScript、TypeScript、Java）或 `ctx.InputFiles`（Go）访问文件。AI 不读取 Blob，也不得声称看见未作为附件上传的文件内容。Apply 只更新浏览器 Working Copy，不保存、不运行、不修改 Credential 真值或运行状态。
 
 AI 对话仅在当前页面内存中保留，用于围绕当前 Adapter Working Copy 连续调试。同页关闭再打开面板保留临时消息；刷新、离开后重新挂载或切换账号/Adapter 会清空消息和 Candidate，不保存或恢复历史聊天。每轮携带有界最近消息，附件、摘录和工具材料按现有请求边界处理；失败重试及重新生成使用该轮冻结请求。Candidate 仍须显式查看 Diff 并 Apply，不能自动保存或执行。
 
