@@ -1357,7 +1357,18 @@ def test_control_fd_is_really_closed_before_empty_headers_or_last_bytes(
         def rollback(self):
             pass
 
+        def commit(self):
+            ledger.append("commit")
+
+    ledger = []
+    monkeypatch.setattr(config.settings, "control_ha_slot", None)
     monkeypatch.setattr(db, "SessionLocal", Session)
+    monkeypatch.setattr(
+        managed_input_download_v4, "take_shared_stream", lambda _s, g: ledger.append(g.stream_id)
+    )
+    monkeypatch.setattr(
+        managed_input_download_v4, "close_shared_stream", lambda _s, sid: ledger.append(sid)
+    )
     grant = SimpleNamespace(
         package_kind=None,
         stream_id=uuid4(),
@@ -1425,6 +1436,7 @@ def test_control_fd_is_really_closed_before_empty_headers_or_last_bytes(
             assert ready["closed"] is True
         thread.join(timeout=2)
         assert observed == ["physically_closed"] and not errors
+        assert ledger == [grant.stream_id, "commit", grant.stream_id, "commit"]
         assert not thread.is_alive()
     finally:
         parent.close()

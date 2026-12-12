@@ -490,6 +490,7 @@ class _Result:
     input_cutoff: float | None = None
     preparation_path: str = "retained"
     claim_digest: bytes | None = field(default=None, repr=False)
+    confirm_until_ns: int | None = None
 
 
 @dataclass(eq=False)
@@ -1057,6 +1058,7 @@ class _ClaimSlot:
                     attempt_id=candidate.attempt_id,
                     execution_timeout=execution_timeout,
                     idle_until=idle_until,
+                    confirm_until_ns=confirm_until_ns,
                 )
             elif not self._expire(entry):
                 raise ClaimUnavailable("Claim transport cleanup unconfirmed")
@@ -1078,7 +1080,13 @@ class _ClaimSlot:
             self._expire(entry)
 
     def _retain_result_from_claim(
-        self, entry: _Claim, *, attempt_id: int, execution_timeout: object, idle_until: object
+        self,
+        entry: _Claim,
+        *,
+        attempt_id: int,
+        execution_timeout: object,
+        idle_until: object,
+        confirm_until_ns: int | None = None,
     ) -> None:
         """Transfer the exact child slot; idle retention grants no execution authority."""
         with self._lock:
@@ -1128,6 +1136,7 @@ class _ClaimSlot:
                 allocation=self._allocation,
                 input_cutoff=entry.input_cutoff,
                 claim_digest=hashlib.sha256(entry.token.encode()).digest(),
+                confirm_until_ns=confirm_until_ns,
             )
             self._result = retained
             self._spawning = False
@@ -2284,6 +2293,7 @@ class ClaimCoordinator:
                 if (
                     process is None
                     or retained.authority is not process
+                    or retained.confirm_until_ns != confirm_until_ns
                     or settings.control_ha_slot is not None
                     or retained.claim_digest is None
                     or not hmac.compare_digest(

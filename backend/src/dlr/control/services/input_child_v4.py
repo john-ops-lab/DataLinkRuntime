@@ -114,14 +114,13 @@ def serve(channel: Any, request: dict[str, Any], envelope: Any, *, idle_until: f
                 authority=authority,
                 builtin_package=package_download,
             )
-            if config.settings.control_ha_slot is not None:
-                downloads.take_shared_stream(session, grant)
+            # Single-node recovery can replace the original interpreter too.
+            # Consume this file once per Attempt before any storage IO, even
+            # when the next request will land on the same Control.
+            downloads.take_shared_stream(session, grant)
             gate.check()
-            if config.settings.control_ha_slot is not None:
-                session.commit()
-                shared_stream = grant.stream_id
-            else:
-                session.rollback()
+            session.commit()
+            shared_stream = grant.stream_id
         deadline = min(deadline, started + remaining)
 
         def recheck() -> None:

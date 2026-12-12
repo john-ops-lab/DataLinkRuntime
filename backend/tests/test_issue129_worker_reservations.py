@@ -1685,15 +1685,20 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
         assert json.loads(prepare(peer, node_b)[1])["decision"] == "ACK_NOOP"
         with monkeypatch.context() as single:
             single.setattr(settings, "control_ha_slot", None)
-            assert first.finalize(process=node_a, token=offered.token, **identity)
+            until = time.time_ns() + 4_000_000_000
+            replay = dict(process=node_a, token=offered.token, confirm_until_ns=until, **identity)
+            assert first.finalize(**replay)
             retained = first._slots[0]._result
             assert retained is not None
             with pytest.raises(coordinator.ClaimUnavailable):
-                first.finalize(process=node_a, token="z" * 43, **identity)
-            assert first._slots[0]._result is retained
+                first.finalize(**{**replay, "token": "z" * 43})
+            for changed in (until - 6_000_000_000, until + 6_000_000_000, None):
+                with pytest.raises(coordinator.ClaimUnavailable):
+                    first.finalize(**{**replay, "confirm_until_ns": changed})
+                assert first._slots[0]._result is retained and not retained.closed
             # Discard the first response. Retry the exact operation inside the
             # original window, re-establishing the input and result channel.
-            assert first.finalize(process=node_a, token=offered.token, **identity)
+            assert first.finalize(**replay)
             resumed = first._slots[0]._result
             assert retained.closed and resumed is not None and resumed is not retained
             assert resumed.pending_stage == retained.pending_stage
@@ -1703,7 +1708,7 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
             )
             assert stream.closed and resumed.claim_digest is None
             with pytest.raises(coordinator.ClaimUnavailable):
-                first.finalize(process=node_a, token=offered.token, **identity)
+                first.finalize(**replay)
             assert first._slots[0]._result is resumed and not resumed.closed
         with factory() as session:
             assert session.scalar(select(func.count()).select_from(ExecutionAttempt)) == 1
