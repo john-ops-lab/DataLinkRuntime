@@ -59,4 +59,4 @@ Control SHALL 将一个有效派发代发往一个 Worker 的固定队列。fixe
 
 #### Scenario: 原派发代的消息迟到
 - **WHEN** 已改选目标或同一消息重复投递
-- **THEN** 旧代可在核对身份与代次后按服务端裁决返回 ACK_NOOP。授予新 Attempt 前须复核当前派发代、实例与 Slot，reserved 模式还须复核预留。重复投递不能创建第二个有效活动 Attempt。
+- **THEN** 旧代可在核对身份与代次后按服务端裁决返回 ACK_NOOP。授予新 Attempt 前须复核当前派发代、Worker 身份与 Slot。v4 还须核对当前实例，reserved 模式还须复核预留。重复投递不能创建第二个有效活动 Attempt。
