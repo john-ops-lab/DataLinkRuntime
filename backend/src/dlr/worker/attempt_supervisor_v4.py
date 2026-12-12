@@ -242,7 +242,7 @@ class AttemptSupervisor:
         self._stop_requested = threading.Event()
         self._closed = False
         self._terminal: dict[str, object] | None = None
-        self._terminal_acknowledged = False
+        self._terminal_reap_deadline: float | None = None
         self._collected: SupervisorObservation | None = None
         self._probe_state = "unused"
         self._sandbox_launch = sandbox_launch
@@ -684,13 +684,19 @@ class AttemptSupervisor:
         # No stop can be queued after the acknowledgement.
         with self._stop_lock:
             self._stop_requested.set()
-            if not self._terminal_acknowledged:
+            if self._terminal_reap_deadline is None:
                 _send(self._sock, {"op": "ack_stopped"})
-                self._terminal_acknowledged = True
+                self._terminal_reap_deadline = time.monotonic() + 3.0
                 self._terminal = response
+            reap_by = self._terminal_reap_deadline
+        now = time.monotonic()
+        if now >= reap_by:
+            raise ValueError("supervisor exit unverified")
         try:
-            exit_status = self._process.wait(timeout=max(0.001, end - time.monotonic()))
+            exit_status = self._process.wait(timeout=max(0.0, min(end, reap_by) - now))
         except subprocess.TimeoutExpired:
+            if time.monotonic() >= reap_by:
+                raise ValueError("supervisor exit unverified") from None
             # The validated terminal survives a short caller observation window.
             return SupervisorObservation("pending", "supervisor_exit_pending")
         if exit_status != 0:
@@ -809,7 +815,7 @@ def start_supervisor(
                     args,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=None,
+                    stderr=subprocess.DEVNULL,
                     env={},
                     close_fds=True,
                     pass_fds=descriptors,

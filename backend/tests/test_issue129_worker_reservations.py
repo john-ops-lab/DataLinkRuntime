@@ -1542,13 +1542,17 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
             with sock:
                 sock.sendall(b"R")
                 try:
-                    child._run(sock, limit)
+                    binding = child._run(sock, limit)
+                    if binding is not None and settings.control_ha_slot is None:
+                        # Stand in for the retained result loop until the parent
+                        # hands off the slot. The Claim transaction above is real.
+                        sock.recv(1)
                 except Exception as error:
                     errors.append(error)
 
         state.thread = Thread(target=run, daemon=True)
         state.thread.start()
-        return state, SimpleNamespace(pid=1)
+        return state, SimpleNamespace(pid=1, poll=lambda: None if state.thread.is_alive() else 0)
 
     def reap(_slot, process, pidfd, state):
         if state is not None:
@@ -1559,8 +1563,8 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
     monkeypatch.setattr(coordinator._ClaimSlot, "_spawn_child", spawn)
     monkeypatch.setattr(coordinator._ClaimSlot, "_discard_unpublished", reap)
 
-    def observe(ref, credential, proof, action, *, claim_deadline):
-        assert time.monotonic() < claim_deadline
+    def observe(ref, credential, proof, action, *, request_deadline):
+        assert time.monotonic() < request_deadline
         return attempt_lease_candidates_v4.issue_attempt_candidate_proof(
             factory,
             expected=ref,
@@ -1576,6 +1580,8 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
             check_authority=lambda: None,
             claim_child_identity=lambda: (str(ident), token, time.monotonic() + 25),
             observe_attempt_candidate=observe,
+            worker_fence=Mock(return_value=Mock()),
+            worker_proof_authority=Mock(return_value=context.authority),
         )
 
     first, peer = coordinator.ClaimCoordinator(), coordinator.ClaimCoordinator()
@@ -1662,6 +1668,21 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
         proof = first.finalize(process=node_a, token=offered.token, **identity)
         assert proof
         assert json.loads(prepare(peer, node_b)[1])["decision"] == "ACK_NOOP"
+        with monkeypatch.context() as single:
+            single.setattr(settings, "control_ha_slot", None)
+            assert first.finalize(process=node_a, token=offered.token, **identity)
+            retained = first._slots[0]._result
+            assert retained is not None
+            with pytest.raises(coordinator.ClaimUnavailable):
+                first.finalize(process=node_a, token="z" * 43, **identity)
+            assert first._slots[0]._result is retained
+            # Discard the first response. Retry the exact operation inside the
+            # original window, re-establishing the input and result channel.
+            assert first.finalize(process=node_a, token=offered.token, **identity)
+            resumed = first._slots[0]._result
+            assert retained.closed and resumed is not None and resumed is not retained
+            assert resumed.pending_stage == retained.pending_stage
+            assert resumed.input_cutoff <= retained.input_cutoff
         with factory() as session:
             assert session.scalar(select(func.count()).select_from(ExecutionAttempt)) == 1
             assert session.scalar(select(AttemptLeaseCandidateV4.revision)) == 1

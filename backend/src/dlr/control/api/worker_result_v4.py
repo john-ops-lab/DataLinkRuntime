@@ -212,7 +212,8 @@ async def _exchange(
             raise ValueError("result unavailable")
         process.check_authority()
         result = JSONResponse(response, headers=_HEADERS)
-        stage_confirmed = operation == "stage"
+        if _clock() >= entry.deadline:
+            raise TimeoutError("result response expired")
         logger.info(
             "result HTTP returning: slot=%s operation=%s worker_id=%s attempt_id=%s "
             "remaining_ms=%s elapsed_ms=%s request_tag=%s path=%s "
@@ -229,6 +230,9 @@ async def _exchange(
             sent_ms,
             returned_ms,
         )
+        if _clock() >= entry.deadline:
+            raise TimeoutError("result response expired")
+        stage_confirmed = operation == "stage"
         return result
     except Exception as error:  # noqa: BLE001 - body and transaction outcome may be private or unknown
         logger.warning(

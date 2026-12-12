@@ -356,7 +356,7 @@ def submit_result(
                     phase = "stage_clock"
                     check_clock(claims.observed_us, started, finished)
                     intent_deadline = _proof_deadline(
-                        finished, claims.proof_before_us, claims.observed_us
+                        started, claims.proof_before_us, claims.observed_us
                     )
                     logger.info(
                         "fixed Worker result intent: stage_elapsed_ms=%d "

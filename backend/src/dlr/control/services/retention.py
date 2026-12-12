@@ -213,16 +213,33 @@ def _lock_history_parents(session: Session, ids: list[int]) -> None:
     ).all()
 
 
-def retire_expired_claims(session: Session, executions: Select[tuple[int]]) -> None:
-    """Caller has locked the parent and verified its terminal and physical evidence."""
+_CLAIM_KEY = (
+    ClaimOperationV4.worker_id,
+    ClaimOperationV4.worker_instance_id,
+    ClaimOperationV4.worker_instance_generation,
+    ClaimOperationV4.message_id,
+)
+
+
+def retire_expired_claims(
+    session: Session,
+    executions: Select[tuple[int]],
+    *,
+    page: list[tuple[Any, ...]] | None = None,
+) -> None:
+    """Retire unlocked offers under the parent locks, including permanent deletion."""
+    claim = ClaimOperationV4
+    # Redelivery locks the offer before its parents. Never wait in reverse order.
+    # A skipped row keeps the parent protected by the caller's final existence check.
+    removable = select(*_CLAIM_KEY).where(
+        claim.execution_id.in_(executions.where(~_open_incident(), ~_reservation_protected())),
+        claim.retain_until <= func.now(),
+    )
+    if page is not None:
+        removable = removable.where(tuple_(*_CLAIM_KEY).in_(page))
     session.execute(
-        delete(ClaimOperationV4)
-        .where(
-            ClaimOperationV4.execution_id.in_(
-                executions.where(~_open_incident(), ~_reservation_protected())
-            ),
-            ClaimOperationV4.retain_until <= func.now(),
-        )
+        delete(claim)
+        .where(tuple_(*_CLAIM_KEY).in_(removable.with_for_update(skip_locked=True, of=claim)))
         .execution_options(synchronize_session=False)
     )
 
@@ -233,12 +250,7 @@ def _expire_claim_page(
     # Keep the recovery ciphertext only while needed, even if Execution history
     # has a longer retention period. Limit this pass by operation, not just parent.
     claim = ClaimOperationV4
-    key = (
-        claim.worker_id,
-        claim.worker_instance_id,
-        claim.worker_instance_generation,
-        claim.message_id,
-    )
+    key = _CLAIM_KEY
     eligible = _retirable_executions()
     if adapter_page is not None:
         eligible = eligible.where(Execution.adapter_id.in_(adapter_page))
@@ -253,15 +265,7 @@ def _expire_claim_page(
     if not rows:
         return
     _lock_history_parents(session, sorted({row[0] for row in rows}))
-    session.execute(
-        delete(claim)
-        .where(
-            tuple_(*key).in_([tuple(row[1:]) for row in rows]),
-            claim.retain_until <= func.now(),
-            claim.execution_id.in_(eligible),
-        )
-        .execution_options(synchronize_session=False)
-    )
+    retire_expired_claims(session, eligible, page=[tuple(row[1:]) for row in rows])
     recheck_local_control(session)
     session.commit()
 

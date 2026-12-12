@@ -12,7 +12,6 @@ import math
 import os
 import re
 import threading
-import time
 import urllib.request
 from collections.abc import Callable
 from uuid import UUID, uuid4
@@ -198,7 +197,15 @@ class AttemptLeaseSession:
                     started = parent._require_before(deadline)
                     if confirmation_cutoff is None:
                         confirmation_cutoff = math.nextafter(started + 5.0, -math.inf)
-                        confirm_until_ns = time.time_ns() + 5_000_000_000
+                        # The signed DB sample precedes receipt. Count only elapsed
+                        # monotonic time since receipt, never a Worker's wall clock.
+                        observation = parent._observation
+                        if observation is None or not observation[2] <= started:
+                            raise AttemptLeaseError("Attempt authority unavailable")
+                        observed_us, _, received = observation
+                        confirm_until_ns = (
+                            observed_us * 1_000 + int((started - received) * 1e9) + 5_000_000_000
+                        )
                     deadline = min(deadline, confirmation_cutoff)
                     if managed_files and result._input_deadline is None:
                         # The five seconds start with the first actual finalize exchange.

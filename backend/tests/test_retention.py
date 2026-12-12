@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -137,6 +137,20 @@ def test_claim_recovery_expires_only_after_settlement_and_retention(
             )
         # The last offer has no Attempt but still has unresolved delivery custody.
         session.add(ExecutionInfrastructureIncident(execution_id=ids[-1], kind="delivery_unknown"))
+    # A late redelivery already owns the offer. Neither sweep may wait on it
+    # while holding the parent, and the parent must survive a skipped offer.
+    with session_factory.begin() as delivery, session_factory() as gc:
+        delivery.execute(
+            select(ClaimOperationV4)
+            .where(ClaimOperationV4.execution_id == ids[0])
+            .with_for_update()
+        ).all()
+        gc.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        retention._expire_claim_page(gc, 10, None)
+        gc.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        assert _delete_batch(gc, [ids[0]]) == 0
+        assert gc.get(Execution, ids[0]) is not None
+        assert gc.scalar(select(ClaimOperationV4).where(ClaimOperationV4.execution_id == ids[0]))
     with session_factory() as session:
         report = cleanup_execution_retention(session, now=now)
         assert (report.deleted, report.failures) == (1, 0)

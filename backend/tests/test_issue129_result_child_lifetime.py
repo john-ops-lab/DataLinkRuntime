@@ -47,6 +47,11 @@ with socket.socket(fileno=fd) as channel:
     for _ in range(2):
         request=frame(channel);send(channel,{'state':'ready'})
         read(channel,request['body_bytes'])
+        if request['operation']=='input':
+            send(channel,{'state':'input_ready','size':0,'closed':True,
+                          'stream_id':'11111111-1111-4111-8111-111111111111',
+                          'control_deadline':request['control_deadline']})
+            break
         if request['operation']=='stage':
             assert isinstance(request['idle_until'],(int,float))
             assert not isinstance(request['idle_until'],bool)
@@ -1379,6 +1384,35 @@ raise SystemExit(child.main())
             self.assertTrue(all(child.poll() is not None for child in children))
             self.assertFalse(pool._shutdown_failures)
 
+    def test_ha_input_reaps_borrowed_preload_before_spawning(self):
+        with (
+            _world(slots=2) as (pool, authority, children),
+            patch.object(module.settings, "control_ha_slot", "a"),
+        ):
+            pool.anticipate_claim(authority)
+            pool.anticipate_result(authority)
+            for warm in (pool._claim_warm, pool._warm):
+                with warm.condition:
+                    self.assertTrue(
+                        warm.condition.wait_for(lambda item=warm: item.transport is not None, 3)
+                    )
+            processes = [child.pid for child in children if child.poll() is None]
+            self.assertEqual(len(processes), 2)
+            peaks = []
+            launch = module.subprocess.Popen
+
+            def counted(*args, **kwargs):
+                child = launch(*args, **kwargs)
+                peaks.append(sum(p.poll() is None for p in children))
+                return child
+
+            with patch.object(module.subprocess, "Popen", side_effect=counted):
+                stream = pool.begin_input(authority, metadata=_metadata())
+            self.assertTrue(stream.closed)
+            self.assertEqual(peaks, [2])
+            self.assertNotIn(children[-1].pid, processes)
+            self.assertIsNotNone(children[-1].poll())
+
     def test_single_slot_never_starts_claim_preload(self):
         with (
             _world(slots=1) as (pool, authority, children),
@@ -1763,6 +1797,12 @@ raise SystemExit(child.main())
             self.assertTrue(pool._poisoned.is_set())
 
     def test_invalid_stage_proof_reaps_the_retained_child(self):
+        self._reject_stage_response(expire_during_verification=False)
+
+    def test_late_stage_proof_reaps_the_retained_child(self):
+        self._reject_stage_response(expire_during_verification=True)
+
+    def _reject_stage_response(self, *, expire_during_verification):
         from fastapi import HTTPException
         from starlette.requests import Request
 
@@ -1789,7 +1829,31 @@ raise SystemExit(child.main())
                 },
                 receive,
             )
+            late = False
+            authority._deployment.authority = SimpleNamespace(cluster_id=uuid4())
+            authority._deployment.authority_epoch = uuid4()
+
+            def verify(_token, _key):
+                nonlocal late
+                if not expire_during_verification:
+                    return None
+                late = True
+                return SimpleNamespace(
+                    intent_id=UUID("11111111-1111-4111-8111-111111111111"),
+                    observation_nonce=UUID(metadata["observation_nonce"]),
+                    worker_id=1,
+                    attempt_id=9,
+                    instance_id=UUID(metadata["instance_id"]),
+                    generation=1,
+                    cluster_id=authority._deployment.authority.cluster_id,
+                    authority_epoch=authority._deployment.authority_epoch,
+                )
+
             with (
+                patch.object(
+                    api, "_clock", side_effect=lambda: module._clock() + (6 if late else 0)
+                ),
+                patch.object(api, "verify_result_intent_proof_signature", side_effect=verify),
                 patch.object(api, "_coordinator", return_value=coordinator),
                 patch.object(api, "_process", return_value=authority),
                 patch.object(
@@ -1800,6 +1864,7 @@ raise SystemExit(child.main())
                 self.assertRaises(HTTPException) as error,
             ):
                 asyncio.run(api._exchange(request, 1, 9, "stage"))
+            self.assertEqual(late, expire_during_verification)
             self.assertEqual(error.exception.status_code, 503)
             self.assertEqual(len(children), 1)
             self.assertIsNotNone(children[0].poll())

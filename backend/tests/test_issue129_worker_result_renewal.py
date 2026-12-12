@@ -1132,7 +1132,7 @@ def _heartbeat_fixture(monkeypatch, first_error):
     session._proof = "old"
     session._nominal_deadline = 130.0
     session._guard_deadline = 130.0
-    session._observation = (1, 100.0, 100.2)
+    session._observation = (1, 99.8, 100.0)
     session._last_claim_heartbeat_start = None
     session._timeout = 5.0
     session._verification_key = b"k" * 32
@@ -1829,6 +1829,9 @@ def test_claim_finalize_reuses_proposal_across_consecutive_transient_failures(mo
     parent._base_url = "https://control"
     parent._credential = "credential"
     parent._timeout = 5.0
+    db_us = 1_800_000_000_000_000
+    parent._observation = (db_us, 99.0, 99.5)
+    monkeypatch.setattr("time.time_ns", lambda: db_us * 1_000 + 1_500_000_000)
     parent._post = Mock(side_effect=[error, error, b'{"attempt_proof":"attempt-proof"}'])
     parent._body = Mock(return_value={"attempt_proof": "attempt-proof"})
     monkeypatch.setattr(
@@ -1854,7 +1857,7 @@ def test_claim_finalize_reuses_proposal_across_consecutive_transient_failures(mo
     confirmation_headers = {
         call.args[0].headers["X-dlr-claim-confirm-until-ns"] for call in parent._post.call_args_list
     }
-    assert len(confirmation_headers) == 1
+    assert confirmation_headers == {str(db_us * 1_000 + 5_500_000_000)}
     request_ids = [
         call.args[0].headers["X-dlr-claim-request-id"] for call in parent._post.call_args_list
     ]

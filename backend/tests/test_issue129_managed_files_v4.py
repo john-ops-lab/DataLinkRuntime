@@ -317,6 +317,23 @@ def _terminal_supervisor(monkeypatch, response, waits=(), check_live=None):
     return module.AttemptSupervisor(live, channel, process, sandbox_launch=True), acks
 
 
+def test_supervisor_terminal_does_not_restart_reap_budget(monkeypatch):
+    supervisor, acks = _terminal_supervisor(
+        monkeypatch,
+        {"event": "stopped", "cgroup_drained": True, "exit_code": 0},
+        waits=[subprocess.TimeoutExpired("supervisor", 0.001)] * 2,
+    )
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    assert supervisor.collect(timeout=0.1).state == "pending"
+    now[0] += 2.9
+    assert supervisor.collect(timeout=0.1).state == "pending"
+    now[0] += 0.2
+    assert supervisor.collect(timeout=0.1).state == "uncertain"
+    assert supervisor._closed and acks == [{"op": "ack_stopped"}]
+    assert supervisor._live._helper_inflight and not supervisor._live._execution_finished
+
+
 def test_supervisor_terminal_survives_short_observation_window(monkeypatch):
     supervisor, acks = _terminal_supervisor(
         monkeypatch,

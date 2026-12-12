@@ -25,6 +25,10 @@ Worker SHALL 沿用原协议和认证，通过同一入口办理注册、心跳�
 - **THEN** B 按 proposal digest 和消息身份读取共享 operation；请求摘要一致且 prepared proposal 尚未过期时重放原 prepare 响应。已过期且未提交的 operation 在行锁内换成新 proposal 和精确响应，旧 token 随后不得提交；若旧 finalize 已先取得锁并提交，则仍只恢复原 Attempt。finalize 在 operation 行锁及原业务锁序内区分 prepared 与 committed，Attempt 和 operation 在同一事务提交，已提交操作只读回原 revision-1 candidate 并重新校验当前权限后签发 proof。首次持久化 Confirm 截止前，MUST 在同一事务复核本次 Worker proof、Control fence、部署权威、本地截止和数据库剩余时间；拒绝或过期不得留下截止。Worker 首次 finalize 以 `X-DLR-Claim-Confirm-Until-Ns` 固定原请求截止，重试和跨节点接管沿用同一值，截止提交是接受点，提交后不得因权威变化改判请求拒绝。任意节点不得重复创建 Attempt、用内存 entry 充当恢复依据或绕过原截止、取消和 fencing。
 - 本地 child 与对端转发只可作为物理执行和资源优化，不是恢复权威。同节点重复 prepare 在消息已有 operation、旧响应已流完且没有 streaming/finalize 在途时，可先回收旧物理 child 并直接重放共享响应，不得再次执行业务 prepare；其他在途状态继续拒绝回收。子进程回收不得删除未结 operation；敏感 proposal、响应及 Claim/Cleanup token 仅以密文保存，旧 proof 不得绕过当前校验直接返回。并发 finalize 由数据库唯一约束串行裁决，原节点不可用不再使同一 Claim 无法恢复。
 
+#### Scenario: 单节点在交接结果通道后丢失 Claim 成功响应
+- **WHEN** 完成提交的同一 Worker 在原确认期限内使用同一 proposal 重试，原进程仍保留空闲的文件及结果通道
+- **THEN** Control MUST 先核对原 proposal、实例、凭据和当前 proof，拒绝回收在途的输入和结果通道。只有确认旧进程已回收，才能在原截止内重新从共享 operation 验证当前权限、读回原 Attempt，并为该 Attempt 恢复文件和结果通道。不得重新分配 Attempt 或延长文件准备时间。
+
 #### Scenario: Claim A、结果 stage B 与 finalize A 分阶段回收
 - **WHEN** 双节点纯 JSON 请求依次在 A 完成 Claim、在 B 持久暂存结果，再由 A 接收 finalize
 - **THEN** 双节点纯 JSON 模式中，Claim 已知持久提交后，原节点须在本阶段原有本地截止前确认自己的 child 实际退出并回收，再返回 Attempt proof。结果 stage 已持久化后也须在原截止内回收该阶段 child，再返回已签名 intent proof。任一节点在空闲且有额度的槽中为 finalize 启动新的有界 child，核对原 nonce、签名、正文 MAC、Worker/实例/generation、Attempt、持久 intent 和原证明有效期；新 child 不延长证明有效期。result 预热仅按需启动，空闲满五秒即回收，HA 启动不得无条件常驻。无效或迟到的 finalize 不关闭其他进程；回收未知保留占用与持久责任，不返回声称本阶段已完成的证明。默认单 Control 保留原通道及文件支持。

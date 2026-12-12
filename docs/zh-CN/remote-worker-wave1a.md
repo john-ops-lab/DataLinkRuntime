@@ -516,10 +516,13 @@ Control在其finalize入场前冻结同一slot/child的单调时钟准备截止�
 先验证已打开对象，Worker child 独立核对 size/hash；完整集合及 manifest 校验并同步后
 发布 input（文件 0444、目录 0555），manifest 最后发布，业务启动门保持关闭直至成功。
 Worker 首次 finalize 以 `X-DLR-Claim-Confirm-Until-Ns` 固定本次 Confirm 的 UNIX realtime
-纳秒截止，后续重试和跨 Control 接管沿用同一值，不因切换节点重新起算五秒。Control 在首次
+纳秒截止。Worker 从已验签的数据库时间加上自接收证明以来的单调时钟增量，再加五秒，
+避免 Worker 墙钟偏移改变确认窗口。后续重试和跨 Control 接管沿用同一值。Control 在首次
 持久化该截止前复核本次 Worker proof、Control fence、部署权威、本地单调截止及数据库剩余
 时间；拒绝或过期必须回滚，不能留下截止记录。提交是截止持久化的接受点，提交后不再以
-权威变化把已落库截止改判为请求拒绝。
+权威变化把已落库截止改判为请求拒绝。单节点在交接后丢失成功回复时，同一实例可在
+原期限内携原 proposal 重试。Control 先认证请求，仅回收绑定原操作的空闲通道，再从
+数据库复核原提交与当前权限，恢复同一 Attempt 的文件和结果通道。在途输入不被置换。
 原 staging 与 Sandbox 副本并存计入预算。权限只是防误写，同 UID 并非强只读隔离；
 业务仅得到独立副本，不能改变 Control 原件或冻结快照。
 

@@ -1,5 +1,6 @@
 """A stale-delivery observation cannot create an Attempt, offer, or reservation."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
@@ -62,6 +63,8 @@ def _headers(worker):
 
 @pytest.fixture
 def delivery(placement, monkeypatch):  # noqa: F811
+    # The production BOOTTIME clock is Linux-only. Keep the transaction checks real.
+    monkeypatch.setattr(api, "_clock", time.monotonic)
     factory, _, route, _, authority = placement
     worker = _worker(placement)
     with factory.begin() as session:

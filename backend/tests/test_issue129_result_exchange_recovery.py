@@ -12,7 +12,7 @@ from dlr.worker import claim_http_child_v4
 from dlr.worker import result_exchange_v4 as exchange
 from dlr.worker.cgroup_namespace import RootLockHandle
 from dlr.worker.execution_supervision_v4 import ResultSnapshot, SupervisedExecution
-from dlr.worker.lease_session_v4 import WorkerLeaseError
+from dlr.worker.lease_session_v4 import WorkerLeaseError, _proof_deadline
 
 
 def _response(status, body, state="response"):
@@ -154,23 +154,37 @@ def test_result_timeout_header_rejects_expired_budget(monkeypatch, remaining_ns)
         claim_http_child_v4._remaining_result_timeout_us(7_000_000_000 + remaining_ns)
 
 
-def test_result_intent_deadline_starts_after_stage_response(monkeypatch):
-    owner, snapshot, root, _request, parent, _finalization_id = _world(
+def test_late_stage_response_cannot_restore_proof_margin(monkeypatch):
+    owner, snapshot, root, request, parent, _ = _world(
         monkeypatch, _successful_stage_and_finalize()
     )
-    parent._now.side_effect = [100.2, 100.2, 100.4]
-    proof_deadline = Mock(return_value=200.0)
-    monkeypatch.setattr(exchange, "_proof_deadline", proof_deadline)
+    monkeypatch.setattr(exchange, "_proof_deadline", _proof_deadline)
+    # HTTP interval [100.05, 100.15]. A shortened credential leaves only
+    # 0.12 seconds after the five-second margin. At 100.20 the proof is stale.
+    monkeypatch.setattr(
+        exchange,
+        "verify_result_intent_binding",
+        lambda *_args, **_kwargs: SimpleNamespace(observed_us=1, proof_before_us=5_120_001),
+    )
+    clock = iter([100.0, 100.0, 100.2])
 
-    assert exchange.submit_result(
+    def require_before(deadline):
+        now = next(clock, 100.2)
+        if now >= deadline:
+            raise WorkerLeaseError("proof session unavailable")
+        return now
+
+    parent._require_before.side_effect = require_before
+    parent._now.return_value = 100.2
+    assert not exchange.submit_result(
         owner,
         snapshot,
         root_lock=root,
         runtime_root=Path("/runtime"),
         attempt_journal_root=Path("/journal"),
     )
-
-    proof_deadline.assert_called_once_with(100.15000000000002, 1_000, 1)
+    assert request.call_count == 1 and snapshot.intent is None
+    assert any(100.16 < call.args[0] < 100.18 for call in parent._require_before.call_args_list)
 
 
 def test_result_stage_recovers_once_with_the_same_observation_nonce(monkeypatch):

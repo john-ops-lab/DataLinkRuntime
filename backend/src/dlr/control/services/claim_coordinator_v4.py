@@ -485,6 +485,7 @@ class _Result:
     input_active: bool = False
     input_cutoff: float | None = None
     preparation_path: str = "retained"
+    claim_digest: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(eq=False)
@@ -1118,6 +1119,7 @@ class _ClaimSlot:
                 owner=self,
                 allocation=self._allocation,
                 input_cutoff=entry.input_cutoff,
+                claim_digest=hashlib.sha256(entry.token.encode()).digest(),
             )
             self._result = retained
             self._spawning = False
@@ -1413,6 +1415,7 @@ class _ClaimSlot:
                     raise ClaimUnavailable("result unavailable")
                 existing.pending_finalize = None
                 existing.pending_stage = None
+                existing.claim_digest = None
                 existing.metadata = dict(metadata)
                 existing.size = body_bytes
                 existing.sent = 0
@@ -2247,17 +2250,72 @@ class ClaimCoordinator:
         if slot is not None:
             trace.path = "retained"
             try:
-                return slot.finalize(
-                    token=token,
-                    worker_id=worker_id,
-                    instance_id=instance_id,
-                    generation=generation,
-                    credential=credential,
-                    instance_proof=instance_proof,
-                    request_deadline=request_deadline,
-                    confirm_until_ns=confirm_until_ns,
-                    trace=trace,
-                )
+                with slot._lock:
+                    retained = slot._result
+                if retained is None:
+                    return slot.finalize(
+                        token=token,
+                        worker_id=worker_id,
+                        instance_id=instance_id,
+                        generation=generation,
+                        credential=credential,
+                        instance_proof=instance_proof,
+                        request_deadline=request_deadline,
+                        confirm_until_ns=confirm_until_ns,
+                        trace=trace,
+                    )
+                # The first response may have been lost after the single-node
+                # handoff. Authenticate before exchanging its idle interpreter
+                # for a DB resume. The DB rechecks the original committed offer,
+                # including cancellation, capabilities, secrets and both cutoffs.
+                trace.phase = "authenticate_readback"
+                if (
+                    process is None
+                    or retained.authority is not process
+                    or settings.control_ha_slot is not None
+                    or retained.claim_digest is None
+                    or not hmac.compare_digest(
+                        retained.claim_digest, hashlib.sha256(token.encode()).digest()
+                    )
+                    or retained.input_cutoff is None
+                ):
+                    raise ClaimUnavailable("Claim unavailable")
+                request_deadline = min(request_deadline, retained.input_cutoff)
+                if _clock() >= request_deadline:
+                    raise ClaimUnavailable("Claim unavailable")
+                with process._sessions() as session:
+                    fence = process.worker_fence(session, request_deadline=request_deadline)
+                    validate_current_proof(
+                        session,
+                        worker_id=worker_id,
+                        instance_id=instance_id,
+                        generation=generation,
+                        credential=credential,
+                        token=instance_proof,
+                        authority=process.worker_proof_authority(
+                            session, request_deadline=request_deadline
+                        ),
+                    )
+                    fence.check()
+                with slot._lock:
+                    binding = retained.pending_stage
+                    if (
+                        slot._result is not retained
+                        or slot._closing
+                        or slot._spawning
+                        or retained.closed
+                        or retained.input_active
+                        or binding is None
+                        or binding.get("worker_id") != worker_id
+                        or binding.get("instance_id") != str(instance_id)
+                        or binding.get("generation") != generation
+                        or binding.get("credential") != credential
+                        or _clock() >= request_deadline
+                    ):
+                        raise ClaimUnavailable("Claim unavailable")
+                    slot._spawning = True
+                if not slot.end_result(retained):
+                    raise ClaimUnavailable("Claim transport cleanup unconfirmed")
             finally:
                 self._return(slot)
         trace.path = "resume"
@@ -2334,7 +2392,15 @@ class ClaimCoordinator:
     def begin_input(self, process: ControlProcess, *, metadata: dict[str, object]) -> _Input:
         deadline = math.nextafter(_clock() + 5.0, -math.inf)
         self._check_resources(process)
-        with self._borrow(metadata.get("worker_id"), existing=True, deadline=deadline) as (slot, _):
+        with self._borrow(metadata.get("worker_id"), existing=True, deadline=deadline) as (
+            slot,
+            warm,
+        ):
+            # Input uses a one-shot child in HA. The borrowed slot must be
+            # physically empty before that interpreter can start.
+            if warm is not None:
+                warm.retire(deadline)
+                self._live()
             return slot.begin_input(process, metadata, request_deadline=deadline)
 
     def read_input(self, entry: _Input) -> bytes:
