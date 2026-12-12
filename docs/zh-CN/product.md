@@ -1,7 +1,6 @@
 # DLR（DataLinkRuntime）产品定义
 
-> 当前源码基线包含 Issue #130 Reliable Runtime；发布、Hosted CI、独立 Review 与用户验收仍是分开的状态。
-> 本文档描述当前已经实现的产品模型；历史决策见 `docs/specs/README.md`、历史 Specs 与数据库迁移记录。新任务的目标以当前明确授权的 GitHub Issue 为准。
+> 本文以默认单机 Compose 部署为起点。v0.9.0 增加[跨主机 Worker 和池路由](worker-pool-routing.md)，以及独立配置的[双 Control 与基础设施高可用](releases/v0.9.0.md)。下文的固定节点和 ACK 顺序以默认 v3 为例。
 
 ## 1. 产品定位
 
@@ -9,9 +8,9 @@ DLR 是一个轻量的数据适配运行平台，用于 CMDB 等系统的数据�
 
 核心目标：
 
-- 一台服务器与 Docker Compose 即可部署完整平台；
+- 一台符合隔离要求的服务器与 Docker Compose 即可运行基础服务。
 - 在浏览器中完成 Adapter 创建、编辑、保存、运行、停止、Clone 升级与排障；
-- Python、JavaScript、Java 使用一致的 input / output / log 体验；
+- Python、JavaScript、TypeScript、Java 和 Go 共享输入、输出和日志模型。
 - AI Assistant 只产生候选修改，最终保存和运行始终由管理员明确执行；
 - 不发展成工作流引擎、低代码平台或通用插件平台。
 
@@ -30,7 +29,7 @@ DLR 是一个轻量的数据适配运行平台，用于 CMDB 等系统的数据�
 
 ### 2.1 模板广场与 Recipe 实例化
 
-模板广场提供 5 个主题、17 个场景，可从“全部”页签跨分类搜索，也可按厂家、类型、协议和语言筛选。厂家模板使用厂家 Logo；每个场景只提供实际支持的语言，不要求凑齐三种语言。
+模板广场提供 5 个主题、17 个场景，可从“全部”页签跨分类搜索，也可按厂家、类型、协议和语言筛选。厂家模板使用厂家 Logo；每个场景只提供实际支持的语言，可选语言以模板详情为准。
 
 ```text
 模板广场 → 选择场景与语言 → 命名并复制 → 自动进入新适配器编辑页 → 检查或修改配置 → 保存 → 运行
@@ -92,11 +91,10 @@ Adapter 数量上限分批清理；`queued` / `running` / `retry_wait` 永不由
 
 ## 4. 保存与运行节点
 
-- 页面只显示“保存”；
-- 第一次保存必须确定有效在线且语言兼容的运行节点；
-- 只有一个兼容节点时可自动选择；多个节点时由用户明确选择；
-- 后续保存沿用当前运行节点，可在运行设置中查看或修改；
-- 所有运行入口都使用最新已保存内容与 Adapter 当前运行节点。
+- 保存代码会创建版本，输入、凭据和运行设置分别保存。
+- 普通新建 Task 首次保存时，只有一个语言兼容节点可自动选择，多个节点时由用户选择。Webhook 可先保存代码，开启接收时再验证节点和令牌。
+- 停止状态下可以显式绑定固定 Worker 或池规则版本。池路由需要启用预留派发。复制或导入后按提示重新绑定。
+- 已受理执行的自动重试沿用原路由。事件按原配置补处理和显式按当前配置重放的区别见[路由来源](worker-pool-routing.md)。
 
 ## 5. 统一运行锁
 
@@ -147,21 +145,20 @@ Webhook Clone 可以与源 Adapter 使用相同 path，但同一时刻只有一�
 
 ## 9. Runtime Contract
 
-三种语言共享：
+每次调用都接收运行上下文和输入，返回适配器的输出。入口名称和大小写随语言而异。
 
-```text
-Input → handle(context, input) → Output
-```
+| 语言 | 入口 |
+| --- | --- |
+| Python | `def handle(context, input)` |
+| JavaScript | `export async function handle(context, input)` |
+| TypeScript | `export function handle(context: Context, input: unknown)` |
+| Java | `Adapter` 类的 `handle(Context context, Object input)` |
+| Go | `func Handle(ctx *Context, input any) (any, error)` |
 
-- Python：`def handle(context, input)`；
-- JavaScript：`export async function handle(context, input)`；
-- Java：固定 `Adapter` 类与 `handle(Context context, Object input)`；
-- `context.config` 提供非敏感运行参数；
-- `context.secrets.get(key)` 提供绑定凭据；
-- `context.logger` 输出实时日志。
+Python、JavaScript、TypeScript 和 Java 通过 `context.config` 读取非敏感参数，通过 `context.secrets.get(key)` 读取绑定凭据，通过 `context.logger` 输出实时日志。Go 对应的入口是 `ctx.Config`、`ctx.Secrets.Get(key)` 和 `ctx.Logger`。
 
 唯一执行链路的状态包括 `queued / running / retry_wait / succeeded / dead_letter / cancelled / expired`。
-Worker 在 Control durable Claim commit 和私有 journal 原子落盘后 ACK，再进入资源
+默认 v3 Worker 在 Control durable Claim commit 和私有 journal 原子落盘后 ACK，再进入资源
 Sandbox；ACK 后崩溃由 Attempt Lease/Fencing 与新 generation 恢复，不能依赖原消息
 重投。Adapter 对外部系统产生的副作用仍应使用业务幂等键。
 
@@ -169,7 +166,7 @@ Task Starter Code 输出“任务开始 / 任务结束”；Webhook Starter Code
 
 ## 10. AI Assistant 边界
 
-AI Assistant 可以读取当前 Working Copy 和最小非敏感上下文，返回完整 Candidate 并提供 Diff。一次性附件支持 PDF、DOCX、XLS、XLSX、文本、代码与受支持图片；表格只在内存中读取有界单元格显示值，不执行公式、宏或外链。当前 Managed Input 只向 AI 暴露排序后的文件名、类型等安全标签和三语言 `context.input_files` / `context.inputFiles` 指引，AI 不读取 Blob，也不得声称看见未作为附件上传的文件内容。Apply 只更新浏览器 Working Copy，不保存、不运行、不修改 Credential 真值或运行状态。
+AI Assistant 可以读取当前 Working Copy 和最小非敏感上下文，返回完整 Candidate 并提供 Diff。一次性附件支持 PDF、DOCX、XLS、XLSX、文本、代码与受支持图片；表格只在内存中读取有界单元格显示值，不执行公式、宏或外链。当前 Managed Input 只向 AI 暴露排序后的文件名、类型等安全标签和对应语言的文件访问指引。Worker 通过 `context.input_files`（Python）、`context.inputFiles`（JavaScript、TypeScript、Java）或 `ctx.InputFiles`（Go）访问文件。AI 不读取 Blob，也不得声称看见未作为附件上传的文件内容。Apply 只更新浏览器 Working Copy，不保存、不运行、不修改 Credential 真值或运行状态。
 
 AI 对话仅在当前页面内存中保留，用于围绕当前 Adapter Working Copy 连续调试。同页关闭再打开面板保留临时消息；刷新、离开后重新挂载或切换账号/Adapter 会清空消息和 Candidate，不保存或恢复历史聊天。每轮携带有界最近消息，附件、摘录和工具材料按现有请求边界处理；失败重试及重新生成使用该轮冻结请求。Candidate 仍须显式查看 Diff 并 Apply，不能自动保存或执行。
 
@@ -200,7 +197,7 @@ AI 助手输入区仅保留附件和发送。输入文字与对话正文使用�
 
 不实现 Adapter 串联、DAG、同步 Webhook invoke、URL takeover、常驻 Adapter、RBAC、
 AI 自动执行循环、通用插件框架、统一 Sink、用户级语言偏好、机器自动翻译用户内容、
-第三语言或 RabbitMQ 集群 HA。Reliable Runtime 的重试是单个 Execution 的有界恢复
+第三种界面语言。Reliable Runtime 的重试是单个 Execution 的有界恢复
 合同，不是通用工作流编排。
 
 ## 14. 当前完成判据

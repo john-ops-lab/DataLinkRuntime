@@ -1,8 +1,6 @@
 # DLR（DataLinkRuntime）Product Definition
 
-> The current source baseline includes the Issue #130 Reliable Runtime. Release,
-> Hosted CI, independent Review, and user acceptance remain separate states.
-> This document describes the currently implemented product model. Historical decisions live in `docs/specs/README.md`, historical Specs and the database migration history. New work is governed by the currently authorized GitHub Issue.
+> This guide starts with the default single-host Compose deployment. v0.9.0 adds [remote Workers and pool routing](worker-pool-routing.md) and [separately configured dual Control and HA infrastructure](releases/v0.9.0.md). The fixed-node and ACK examples below describe the default v3 path.
 
 ## 1. Product Positioning
 
@@ -11,10 +9,10 @@ parsing, transformation and output for CMDB and other systems.
 
 Core goals:
 
-- One server and Docker Compose are enough to deploy the full platform;
+- Run the default services with Docker Compose on one compatible host.
 - Adapter creation, editing, saving, running, stopping, Clone upgrade and
   troubleshooting all happen in the browser;
-- Python, JavaScript and Java share one consistent input / output / log experience;
+- Python, JavaScript, TypeScript, Java and Go share the input, output and logging model.
 - The AI Assistant only produces Candidate changes; saving and running are always
   explicit administrator actions;
 - It must not grow into a workflow engine, a low-code platform or a generic plugin
@@ -36,7 +34,7 @@ and pins later runs to the latest saved content.
 
 ### 2.1 Template Gallery and Recipe Instantiation
 
-Template Gallery offers 5 themes and 17 scenarios. The default All tab searches across categories; vendor, type, protocol, and language filters narrow the results. Vendor templates use vendor logos. Each scenario offers its supported languages without requiring all three languages.
+Template Gallery offers 5 themes and 17 scenarios. The default All tab searches across categories; vendor, type, protocol, and language filters narrow the results. Vendor templates use vendor logos. Each scenario lists the languages it supports.
 
 ```text
 Template Gallery → choose a scenario and language → name and copy → edit the new Adapter → check or change configuration → save → run
@@ -102,13 +100,10 @@ Select adapters, select the current visible list, clear the selection, and start
 
 ## 4. Saving and the Run Node
 
-- The page only shows “Save”;
-- The first save must determine an effective-online, language-compatible run node;
-- A single compatible node is selected automatically; with multiple nodes the user
-  chooses explicitly;
-- Later saves keep using the current run node, which can be viewed or changed in Run
-  Settings;
-- Every run entry uses the latest saved content and the Adapter's current run node.
+- Saving code creates a revision. Input, credential bindings and run settings are saved separately.
+- On the first save of a new Task, the editor can select a single compatible Worker automatically. Choose a node when several qualify. A Webhook can save code before the node and token checks at activation.
+- A stopped adapter can bind a fixed Worker or a pool revision. Pool routing requires reserved placement. Rebind after cloning or importing when prompted.
+- An automatic retry keeps the accepted route. See [route provenance](worker-pool-routing.md) for the difference between replay with the original or the current configuration.
 
 ## 5. Unified Run Lock
 
@@ -170,21 +165,20 @@ bin, but the current product offers no recycle bin entry.
 
 ## 9. Runtime Contract
 
-All three languages share:
+Each invocation receives the runtime context and input, then returns the adapter output. Entry points are case-sensitive.
 
-```text
-Input → handle(context, input) → Output
-```
+| Language | Entry point |
+| --- | --- |
+| Python | `def handle(context, input)` |
+| JavaScript | `export async function handle(context, input)` |
+| TypeScript | `export function handle(context: Context, input: unknown)` |
+| Java | `handle(Context context, Object input)` on the `Adapter` class |
+| Go | `func Handle(ctx *Context, input any) (any, error)` |
 
-- Python: `def handle(context, input)`;
-- JavaScript: `export async function handle(context, input)`;
-- Java: a fixed `Adapter` class with `handle(Context context, Object input)`;
-- `context.config` provides non-sensitive run parameters;
-- `context.secrets.get(key)` provides bound credentials;
-- `context.logger` emits live logs.
+Python, JavaScript, TypeScript and Java expose non-sensitive parameters through `context.config`, bound credentials through `context.secrets.get(key)` and live logging through `context.logger`. Go uses `ctx.Config`, `ctx.Secrets.Get(key)` and `ctx.Logger`, respectively.
 
 The sole execution path uses `queued / running / retry_wait / dead_letter` and the
-existing terminal states. Worker ACKs after the durable Control Claim commits and
+existing terminal states. The default v3 Worker ACKs after the durable Control Claim commits and
 its private journal is atomically persisted, then enters the resource Sandbox. A
 post-ACK crash is recovered through Attempt Lease/Fencing and a new generation, not
 by relying on the original message redelivery. Adapter side effects against external
@@ -203,8 +197,9 @@ The AI Assistant can read the current Working Copy and minimal non-sensitive con
 return a complete Candidate and provide a Diff. One-request attachments support PDF,
 DOCX, XLS, XLSX, text, code, and supported images. Spreadsheet extraction is bounded
 and in-memory; it never evaluates formulas, macros, or external links. Current Managed
-Input contributes only ordered safe labels and the three-language
-`context.input_files` / `context.inputFiles` contract: AI never reads its Blob and
+Input contributes only ordered safe labels and language-specific file access guidance.
+Worker code uses `context.input_files` (Python), `context.inputFiles` (JavaScript, TypeScript and Java)
+or `ctx.InputFiles` (Go). The assistant never reads the stored Blob and
 must not claim to know content that was not separately attached. Apply only updates
 the browser Working Copy; it does not save, run, or modify Credential true values or
 run state.
@@ -251,8 +246,7 @@ default `zh-CN`, switchable to `en`:
 
 No Adapter chaining, DAG, URL takeover, resident Adapter,
 RBAC, AI auto-execution loop, generic plugin framework, unified Sink, user-level
-language preference, machine translation of user content, a third language, or a
-RabbitMQ HA cluster. Reliable Runtime retry is a bounded recovery contract for one
+language preference, machine translation of user content, a third UI language. Reliable Runtime retry is a bounded recovery contract for one
 Execution, not general workflow orchestration.
 
 ## 14. Current Completion Criteria

@@ -31,3 +31,24 @@ web/test-results/
 .DS_Store
 
 docker/typescript/node_modules/
+
+# Local archives, private review configuration and run records
+/*.zip
+/*.tar
+/*.tar.gz
+/*.tar.zst
+/.opencodereview/config.json
+*.private.*
+*.key
+*.p12
+*.pfx
+
+# Generated browser captures and run reports. Keep the documented design references.
+/docs/ui/**/*.png
+!/docs/ui/m3/*.png
+/docs/ui/**/*.json
+/docs/evidence/**/*.png
+!/docs/evidence/issue215/design-v2.png
+/docs/evidence/**/playwright-report.json
+/docs/evidence/issue117-*/**/*.json
+/docs/evidence/**/test-results/
