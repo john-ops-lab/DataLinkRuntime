@@ -1546,6 +1546,21 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
                     if binding is not None and settings.control_ha_slot is None:
                         # Stand in for the retained result loop until the parent
                         # hands off the slot. The Claim transaction above is real.
+                        try:
+                            request = child._read_frame(sock)
+                        except ValueError:  # The original reply was lost.
+                            return
+                        assert request["operation"] == "input"
+                        child._send_frame(
+                            sock,
+                            {
+                                "state": "input_ready",
+                                "size": 0,
+                                "closed": True,
+                                "stream_id": str(uuid4()),
+                                "control_deadline": request["control_deadline"],
+                            },
+                        )
                         sock.recv(1)
                 except Exception as error:
                     errors.append(error)
@@ -1683,6 +1698,13 @@ def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authorit
             assert retained.closed and resumed is not None and resumed is not retained
             assert resumed.pending_stage == retained.pending_stage
             assert resumed.input_cutoff <= retained.input_cutoff
+            stream = first.begin_input(
+                node_a, metadata={**resumed.pending_stage, "operation": "input", "artifact_id": 4}
+            )
+            assert stream.closed and resumed.claim_digest is None
+            with pytest.raises(coordinator.ClaimUnavailable):
+                first.finalize(process=node_a, token=offered.token, **identity)
+            assert first._slots[0]._result is resumed and not resumed.closed
         with factory() as session:
             assert session.scalar(select(func.count()).select_from(ExecutionAttempt)) == 1
             assert session.scalar(select(AttemptLeaseCandidateV4.revision)) == 1

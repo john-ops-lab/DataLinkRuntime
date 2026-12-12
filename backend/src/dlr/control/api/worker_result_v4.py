@@ -107,7 +107,7 @@ async def _exchange(
     timeout_us = _result_timeout_us(request)
     request_deadline = started + timeout_us / 1_000_000
     entry = None
-    stage_confirmed = False
+    response_ready = False
     request_nonce = receipt_nonce if operation == "finalize" else nonce
     request_tag = hashlib.sha256(request_nonce.bytes).hexdigest()[:16]
     ready_ms = sent_ms = returned_ms = None
@@ -232,7 +232,9 @@ async def _exchange(
         )
         if _clock() >= entry.deadline:
             raise TimeoutError("result response expired")
-        stage_confirmed = operation == "stage"
+        # finish_result has already reaped a successful finalize. Do not queue
+        # another end_result after the last deadline check.
+        response_ready = True
         return result
     except Exception as error:  # noqa: BLE001 - body and transaction outcome may be private or unknown
         logger.warning(
@@ -254,7 +256,7 @@ async def _exchange(
         )
         raise _error(503) from None
     finally:
-        if entry is not None and not stage_confirmed:
+        if entry is not None and not response_ready:
             await run_in_threadpool(coordinator.end_result, entry)
             logger.info(
                 "result HTTP ended: slot=%s operation=%s worker_id=%s attempt_id=%s elapsed_ms=%s",

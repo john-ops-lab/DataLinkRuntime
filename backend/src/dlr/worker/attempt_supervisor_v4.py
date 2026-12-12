@@ -690,8 +690,7 @@ class AttemptSupervisor:
                 self._terminal = response
             reap_by = self._terminal_reap_deadline
         now = time.monotonic()
-        if now >= reap_by:
-            raise ValueError("supervisor exit unverified")
+        # A late caller can still observe an already exited process without waiting.
         try:
             exit_status = self._process.wait(timeout=max(0.0, min(end, reap_by) - now))
         except subprocess.TimeoutExpired:

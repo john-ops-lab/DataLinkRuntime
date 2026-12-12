@@ -64,6 +64,8 @@ def _confirmation_deadline(
             raise ValueError("Claim confirmation unavailable")
         absolute = datetime.fromtimestamp(absolute_ns // 1_000_000_000, tz=UTC)
         absolute += timedelta(microseconds=(absolute_ns % 1_000_000_000) // 1000)
+        if absolute > observed_at + timedelta(seconds=5.5):
+            raise ValueError("Claim confirmation unavailable")
         candidate = min(candidate, absolute)
     confirm_until = min(candidate, stored.prepare_until)
     if stored.confirm_until is not None:
@@ -474,6 +476,13 @@ def _run(
                 live_only=True,
             )
             cap_deadline(session, operation.prepare_until)
+            if confirm_until_ns is not None:
+                before_read = _clock()
+                now = worker_availability.current_time(session)
+                absolute = _confirmation_deadline(operation, input_cutoff, now, confirm_until_ns)
+                deadline = min(deadline, before_read + (absolute - now).total_seconds())
+                input_cutoff = min(input_cutoff, deadline)
+                local_check()
             if operation.state == "prepared":
                 worker_lease_candidates_v4.validate_current_proof(
                     session,
@@ -650,6 +659,7 @@ def _run(
                 "action": action.model_dump(mode="json"),
                 "execution_timeout_seconds": execution_timeout,
                 "result_idle_until": idle_until,
+                "confirmation_deadline": deadline,
             }
             if operation.state == "prepared":
                 _send_frame(channel, {"state": "candidate", **completion})

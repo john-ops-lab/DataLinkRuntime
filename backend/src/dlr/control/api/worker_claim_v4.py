@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
-import time
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -71,14 +69,11 @@ def _confirmation_request_cutoff(request: Request) -> tuple[float, int]:
         raise _error(422)
     now = _clock()
     until_ns = int(raw)
-    remaining = (until_ns - time.time_ns()) / 1_000_000_000
-    if not math.isfinite(remaining) or not 0 < remaining <= 5.5:
+    if until_ns >= 2**63:
         raise _error(422)
-    return min(now + 5.5, now + remaining), until_ns
-
-
-def _confirmation_request_deadline(request: Request) -> float:
-    return _confirmation_request_cutoff(request)[0]
+    # The signed time belongs to the database. Bound local IO immediately,
+    # then narrow it in the admitted child against that same clock.
+    return now + 5.0, until_ns
 
 
 @router.post("/api/workers/{worker_id}/v4/claim/disposition")

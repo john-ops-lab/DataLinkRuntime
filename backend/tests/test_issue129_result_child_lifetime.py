@@ -1796,6 +1796,66 @@ raise SystemExit(child.main())
             self.assertNotIsInstance(raised.exception, module.ClaimCapacityBusy)
             self.assertTrue(pool._poisoned.is_set())
 
+    def test_successful_finalize_does_not_queue_cleanup_after_deadline_check(self):
+        from starlette.requests import Request
+
+        from dlr.control.api import worker_result_v4 as api
+
+        async def receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        with _world(slots=1) as (pool, authority, children):
+            entry = _stage(pool, authority)
+            meta = entry.pending_finalize
+            authority._deployment.authority = SimpleNamespace(cluster_id=uuid4())
+            authority._deployment.authority_epoch = uuid4()
+            proof = SimpleNamespace(
+                intent_id=UUID(meta["intent_id"]),
+                observation_nonce=UUID(meta["observation_nonce"]),
+                worker_id=1,
+                attempt_id=9,
+                instance_id=UUID(meta["instance_id"]),
+                generation=1,
+                cluster_id=authority._deployment.authority.cluster_id,
+                authority_epoch=authority._deployment.authority_epoch,
+            )
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/result/finalize",
+                    "query_string": b"",
+                    "headers": [
+                        (b"content-length", b"2"),
+                        (b"content-type", b"application/json"),
+                        (b"x-dlr-worker-attempt-proof", meta["attempt_proof"].encode()),
+                        (b"x-dlr-result-timeout-us", b"5000000"),
+                        (b"x-dlr-result-observation-nonce", meta["observation_nonce"].encode()),
+                        (b"x-dlr-result-intent", meta["intent_id"].encode()),
+                        (b"x-dlr-result-proof", meta["result_proof"].encode()),
+                        (b"x-dlr-result-receipt-nonce", str(uuid4()).encode()),
+                    ],
+                },
+                receive,
+            )
+            with (
+                patch.object(api, "_coordinator", return_value=pool),
+                patch.object(api, "_process", return_value=authority),
+                patch.object(
+                    api,
+                    "_proved_identity",
+                    return_value=("test-only", proof.instance_id, 1, meta["instance_proof"]),
+                ),
+                patch.object(api, "verify_result_intent_proof_signature", return_value=proof),
+                patch.object(api, "verify_result_receipt", return_value=object()),
+                patch.object(pool, "end_result", wraps=pool.end_result) as extra_cleanup,
+            ):
+                response = asyncio.run(api._exchange(request, 1, 9, "finalize"))
+                self.assertEqual(response.status_code, 200)
+                extra_cleanup.assert_not_called()
+            self.assertTrue(entry.closed)
+            self.assertIsNotNone(children[0].poll())
+
     def test_invalid_stage_proof_reaps_the_retained_child(self):
         self._reject_stage_response(expire_during_verification=False)
 

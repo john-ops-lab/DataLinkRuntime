@@ -747,6 +747,7 @@ def test_committed_claim_waits_for_confirmed_control_renewal(
                 "action": {"attempt_id": 3, "fencing_token": 1, "claim_token": "x" * 32},
                 "execution_timeout_seconds": 60,
                 "result_idle_until": clock() + 90,
+                "confirmation_deadline": float(min(entry.deadline, entry.input_cutoff)),
             }
 
         renewal = None
@@ -841,6 +842,7 @@ def test_candidate_frame_commit_reply_recovery_and_rejections(monkeypatch, outco
             "action": action.model_dump(mode="json"),
             "execution_timeout_seconds": 60,
             "result_idle_until": now[0] + 90,
+            "confirmation_deadline": float(now[0] + 5.0),
         }
 
     replies = [frame("candidate", candidate)]

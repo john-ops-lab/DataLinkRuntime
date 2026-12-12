@@ -1269,31 +1269,35 @@ def test_confirmation_request_budget_survives_control_takeover_before_commit(mon
     from starlette.requests import Request
 
     from dlr.control.api import worker_claim_v4
+    from dlr.control.services import claim_child_v4
 
-    wall_ns = 1_800_000_000_000_000_000
-    deadline_header = str(wall_ns + 4_000_000_000).encode()
-    monkeypatch.setattr(worker_claim_v4.time, "time_ns", lambda: wall_ns)
-    monkeypatch.setattr(worker_claim_v4, "_clock", lambda: 100.0)
-
-    def request():
-        return Request(
+    db_now = datetime(2026, 1, 1, tzinfo=UTC)
+    db_ns = int(db_now.timestamp()) * 1_000_000_000
+    cutoff = db_ns + 5_000_000_000
+    stored = SimpleNamespace(prepare_until=db_now + timedelta(seconds=10), confirm_until=None)
+    for offset, elapsed in ((-1, 0), (3, 1), (2, 5)):
+        now = 100.0 + elapsed
+        monkeypatch.setattr(time, "time_ns", Mock(return_value=db_ns + (elapsed + offset) * 10**9))
+        monkeypatch.setattr(worker_claim_v4, "_clock", Mock(return_value=now))
+        monkeypatch.setattr(claim_child_v4, "_clock", Mock(return_value=now))
+        request = Request(
             {
                 "type": "http",
-                "headers": [(b"x-dlr-claim-confirm-until-ns", deadline_header)],
+                "headers": [(b"x-dlr-claim-confirm-until-ns", str(cutoff).encode())],
             }
         )
-
-    first = worker_claim_v4._confirmation_request_deadline(request())
-    assert first == 104.0
-    wall_ns += 1_000_000_000
-    monkeypatch.setattr(worker_claim_v4, "_clock", lambda: 101.0)
-    takeover = worker_claim_v4._confirmation_request_deadline(request())
-    assert takeover == first
-    assert takeover == 104.0
-    wall_ns += 4_000_000_000
-    with pytest.raises(Exception) as caught:
-        worker_claim_v4._confirmation_request_deadline(request())
-    assert caught.value.status_code == 422
+        io_cap, header = worker_claim_v4._confirmation_request_cutoff(request)
+        assert io_cap == now + 5 and header == cutoff
+        observed = db_now + timedelta(seconds=elapsed)
+        if elapsed < 5:
+            assert claim_child_v4._confirmation_deadline(
+                stored, io_cap, observed, header
+            ) == db_now + timedelta(seconds=5)
+        else:
+            with pytest.raises(ValueError):
+                claim_child_v4._confirmation_deadline(stored, io_cap, observed, header)
+    with pytest.raises(ValueError):
+        claim_child_v4._confirmation_deadline(stored, 110.0, db_now, db_ns + 6_000_000_000)
 
 
 def test_claim_operation_replays_encrypted_response_and_commits_once(api_client, session_factory):

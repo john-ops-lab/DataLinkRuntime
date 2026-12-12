@@ -157,7 +157,7 @@ def _claim_completion(
     worker_id: int,
     instance_id: UUID,
     generation: int,
-) -> tuple[AttemptCandidateRef, AttemptActionBody, object, object]:
+) -> tuple[AttemptCandidateRef, AttemptActionBody, object, object, float]:
     if (
         set(response)
         != {
@@ -166,8 +166,11 @@ def _claim_completion(
             "action",
             "execution_timeout_seconds",
             "result_idle_until",
+            "confirmation_deadline",
         }
         or response["state"] != state
+        or type(response["confirmation_deadline"]) is not float
+        or not math.isfinite(response["confirmation_deadline"])
     ):
         raise ClaimUnavailable("Claim unavailable")
     raw = response["candidate"]
@@ -205,6 +208,7 @@ def _claim_completion(
         action,
         response["execution_timeout_seconds"],
         response["result_idle_until"],
+        response["confirmation_deadline"],
     )
 
 
@@ -996,6 +1000,7 @@ class _ClaimSlot:
                     instance_id=instance_id,
                     generation=generation,
                 )
+                deadline = min(deadline, completion[4])
                 try:
                     response = _read_frame(entry.channel, deadline=deadline)
                 except (OSError, ValueError):
@@ -1015,6 +1020,7 @@ class _ClaimSlot:
                             "action",
                             "execution_timeout_seconds",
                             "result_idle_until",
+                            "confirmation_deadline",
                         )
                     ):
                         raise ClaimUnavailable("Claim unavailable")
@@ -1027,7 +1033,9 @@ class _ClaimSlot:
                     instance_id=instance_id,
                     generation=generation,
                 )
-            candidate, action, execution_timeout, idle_until = completion
+            candidate, action, execution_timeout, idle_until, confirmed_deadline = completion
+            deadline = min(deadline, confirmed_deadline)
+            entry.input_cutoff = min(input_cutoff, deadline)
             trace.phase = "observe_committed_candidate"
             if _clock() >= deadline:
                 raise ClaimUnavailable("Claim unavailable")
@@ -1284,6 +1292,10 @@ class _ClaimSlot:
         self._check_envelope(entry.envelope, entry=entry)
         if _clock() >= stream.deadline:
             raise ClaimUnavailable("input unavailable")
+        # An authenticated GET proves delivery of the Claim response. A late
+        # retry must never reset this child's per-Attempt artifact history.
+        with self._lock:
+            entry.claim_digest = None
         if size == 0:
             self._finish_input(stream)
         return stream
@@ -2305,6 +2317,7 @@ class ClaimCoordinator:
                         or slot._spawning
                         or retained.closed
                         or retained.input_active
+                        or retained.claim_digest is None
                         or binding is None
                         or binding.get("worker_id") != worker_id
                         or binding.get("instance_id") != str(instance_id)
