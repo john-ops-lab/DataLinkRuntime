@@ -72,7 +72,7 @@ managed_files TaskPayload SHALL 只包含 Execution 文件项的 ID、ordinal、
 - **THEN** 拒绝载荷，不启动业务。服务端提交状态未知时保留原责任，不能按 Claim 前等待提前确认消息。
 
 ### Requirement: Workspace 创建前持久化私有清理日志
-Worker MUST 在创建 Workspace、下载文件或启动 Adapter 前，把 execution ID、受控计划路径和原始 Cleanup Token 原子写入 Workspace 外的私有 journal；目录权限为 `0700`、文件为 `0600`，写入使用同目录临时文件、fsync 与原子 rename。
+Worker MUST 在创建 Workspace、下载文件或启动 Adapter 前，把 execution ID、受控计划路径和原始 Cleanup Token 原子写入 Workspace 外的私有 journal；目录权限为 `0700`、文件为 `0600`。新写入先同步同目录临时文件，原子发布后同步目录。v3 使用原子替换，v4 使用硬链接发布并移除临时链接，MUST 不覆盖冲突记录。
 
 #### Scenario: Journal 持久化失败
 - **WHEN** Worker 无法安全持久化清理日志
