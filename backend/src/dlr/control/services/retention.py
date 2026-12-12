@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, exists, or_, select, text
+from sqlalchemy import delete, exists, func, or_, select, text, tuple_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 
@@ -24,6 +25,7 @@ from dlr.common.config import settings
 from dlr.control.models import (
     Adapter,
     AdapterExecutionSlot,
+    ClaimOperationV4,
     Execution,
     ExecutionArtifactHold,
     ExecutionAttempt,
@@ -43,6 +45,15 @@ from dlr.control.services.execution import TERMINAL_STATUSES
 from dlr.control.services.idempotency import cleanup_expired_records
 
 logger = logging.getLogger("dlr.control.retention")
+
+
+def _open_incident() -> Any:
+    return exists(
+        select(1).where(
+            ExecutionInfrastructureIncident.execution_id == Execution.id,
+            ExecutionInfrastructureIncident.status == "open",
+        )
+    ).correlate(Execution)
 
 
 def _v4_attempt_protected() -> Any:
@@ -65,24 +76,16 @@ def _v4_attempt_protected() -> Any:
             ExecutionArtifactHold.purged_at.is_(None),
         )
     ).correlate(Execution)
-    incident_open = exists(
-        select(1).where(
-            ExecutionInfrastructureIncident.execution_id == Execution.id,
-            ExecutionInfrastructureIncident.status == "open",
-        )
-    ).correlate(Execution)
     slot_held = exists(
         select(1).where(AdapterExecutionSlot.active_attempt_id == ExecutionAttempt.id)
     )
-    return exists(
+    history_held = or_(archived, input_retained, replay_retained, _open_incident())
+    protected_attempt = exists(
         select(1).where(
             ExecutionAttempt.execution_id == Execution.id,
             ExecutionAttempt.worker_identity_id.is_not(None),
             or_(
-                archived,
-                input_retained,
-                replay_retained,
-                incident_open,
+                history_held,
                 slot_held,
                 ExecutionAttempt.cleanup_settled_at.is_(None),
                 ExecutionAttempt.journal_retired_at.is_(None),
@@ -91,6 +94,9 @@ def _v4_attempt_protected() -> Any:
             ),
         )
     )
+    # An EXECUTE offer can already exist when no Attempt has committed.
+    protected_offer = exists().where(ClaimOperationV4.execution_id == Execution.id, history_held)
+    return or_(protected_attempt, protected_offer)
 
 
 @dataclass(frozen=True)
@@ -135,12 +141,10 @@ def retention_policies() -> tuple[RetentionPolicy, ...]:
     )
 
 
-def _terminal_query(policy: RetentionPolicy, adapter_id: int) -> Select[tuple[int]]:
+def _retirable_executions() -> Select[tuple[int]]:
     from dlr.control.services.subscription_delivery import execution_protected
 
     return select(Execution.id).where(
-        Execution.adapter_id == adapter_id,
-        Execution.trigger == policy.trigger,
         Execution.status.in_(TERMINAL_STATUSES),
         Execution.admission_released_at.is_not(None),
         ~execution_protected(),
@@ -157,6 +161,17 @@ def _terminal_query(policy: RetentionPolicy, adapter_id: int) -> Select[tuple[in
             )
         ),
         ~_reservation_protected(),
+    )
+
+
+def _terminal_query(policy: RetentionPolicy, adapter_id: int) -> Select[tuple[int]]:
+    return _retirable_executions().where(
+        Execution.adapter_id == adapter_id,
+        Execution.trigger == policy.trigger,
+        ~exists().where(
+            ClaimOperationV4.execution_id == Execution.id,
+            ClaimOperationV4.retain_until > func.now(),
+        ),
     )
 
 
@@ -180,14 +195,10 @@ def _adapter_ids(session: Session, policy: RetentionPolicy) -> list[int]:
     )
 
 
-def _delete_batch(session: Session, ids: list[int]) -> int:
-    if not ids:
-        return 0
-    from dlr.control.services.subscription_delivery import execution_protected
-
+def _lock_history_parents(session: Session, ids: list[int]) -> None:
     if settings.control_ha_slot is not None:
         session.execute(text("SET LOCAL lock_timeout = '250ms'"))
-        assert_local_control(session)
+    assert_local_control(session)
     # Serialize the recheck with Adapter archival before retiring any history.
     session.execute(
         select(Adapter.id)
@@ -195,27 +206,82 @@ def _delete_batch(session: Session, ids: list[int]) -> int:
         .order_by(Adapter.id)
         .with_for_update()
     ).all()
+    # FK inserts take KEY SHARE on the parent. Recheck in a fresh statement
+    # after these locks so an in-flight prepare cannot appear between deletes.
+    session.execute(
+        select(Execution.id).where(Execution.id.in_(ids)).order_by(Execution.id).with_for_update()
+    ).all()
+
+
+_CLAIM_KEY = (
+    ClaimOperationV4.worker_id,
+    ClaimOperationV4.worker_instance_id,
+    ClaimOperationV4.worker_instance_generation,
+    ClaimOperationV4.message_id,
+)
+
+
+def retire_expired_claims(
+    session: Session,
+    executions: Select[tuple[int]],
+    *,
+    page: list[tuple[Any, ...]] | None = None,
+) -> None:
+    """Retire unlocked offers under the parent locks, including permanent deletion."""
+    claim = ClaimOperationV4
+    # Redelivery locks the offer before its parents. Never wait in reverse order.
+    # A skipped row keeps the parent protected by the caller's final existence check.
+    removable = select(*_CLAIM_KEY).where(
+        claim.execution_id.in_(executions.where(~_open_incident(), ~_reservation_protected())),
+        claim.retain_until <= func.now(),
+    )
+    if page is not None:
+        removable = removable.where(tuple_(*_CLAIM_KEY).in_(page))
+    session.execute(
+        delete(claim)
+        .where(tuple_(*_CLAIM_KEY).in_(removable.with_for_update(skip_locked=True, of=claim)))
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _expire_claim_page(
+    session: Session, batch_size: int, adapter_page: tuple[int, ...] | None
+) -> None:
+    # Keep the recovery ciphertext only while needed, even if Execution history
+    # has a longer retention period. Limit this pass by operation, not just parent.
+    claim = ClaimOperationV4
+    key = _CLAIM_KEY
+    eligible = _retirable_executions()
+    if adapter_page is not None:
+        eligible = eligible.where(Execution.adapter_id.in_(adapter_page))
+    rows = list(
+        session.execute(
+            select(claim.execution_id, *key)
+            .where(claim.retain_until <= func.now(), claim.execution_id.in_(eligible))
+            .order_by(claim.retain_until, *key)
+            .limit(batch_size)
+        )
+    )
+    if not rows:
+        return
+    _lock_history_parents(session, sorted({row[0] for row in rows}))
+    retire_expired_claims(session, eligible, page=[tuple(row[1:]) for row in rows])
+    recheck_local_control(session)
+    session.commit()
+
+
+def _delete_batch(session: Session, ids: list[int]) -> int:
+    if not ids:
+        return 0
+    _lock_history_parents(session, ids)
+    eligible = _retirable_executions().where(Execution.id.in_(ids))
+    retire_expired_claims(session, eligible)
     result = cast(
         Any,
         session.execute(
             delete(Execution).where(
-                Execution.id.in_(ids),
-                Execution.status.in_(TERMINAL_STATUSES),
-                Execution.admission_released_at.is_not(None),
-                ~execution_protected(),
-                ~_v4_attempt_protected(),
-                ~exists(
-                    select(1).where(
-                        ExecutionIdempotencyRecord.execution_id == Execution.id,
-                    )
-                ),
-                ~exists(
-                    select(1).where(
-                        ExecutionOutbox.execution_id == Execution.id,
-                        ExecutionOutbox.status.in_(OPEN_OUTBOX_STATES),
-                    )
-                ),
-                ~_reservation_protected(),
+                Execution.id.in_(eligible),
+                ~exists().where(ClaimOperationV4.execution_id == Execution.id),
             )
         ),
     )
@@ -332,6 +398,13 @@ def cleanup_execution_retention(
             Adapter.id,
             limit=16,
         )
+    try:
+        _expire_claim_page(session, settings.execution_retention_batch_size, adapter_page)
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        session.rollback()
+        logger.warning("claim retention page skipped: reason=lock-timeout")
     total_deleted = 0
     total_batches = 0
     total_failures = 0

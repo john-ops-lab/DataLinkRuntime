@@ -19,18 +19,19 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import suppress
-from typing import Any
+from http.client import HTTPResponse
 from urllib.parse import urlsplit
-from uuid import UUID
 
 # This stdlib-only child cannot import the parent package under ``-I -S``.
 # Keep the wire ceiling aligned with ``common.material_transfer_v4``.
 _MATERIAL_SEGMENT_BYTES = 256 * 1024
+# Keep this aligned with ``common.worker_protocol_v4.V4_RESULT_REQUEST_US``.
+_RESULT_REQUEST_TIMEOUT_US = 10_000_000
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(
-        self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any
+        self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str
     ) -> None:
         return None
 
@@ -38,6 +39,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _canonical_uuid(value: object) -> bool:
     if type(value) is not str:
         return False
+    from uuid import UUID
+
     try:
         parsed = UUID(value)
         return parsed.int != 0 and str(parsed) == value
@@ -168,7 +171,9 @@ class _PreadBody:
         return data
 
 
-def _download(response: Any, fd: int, *, size_bytes: int, sha256: str) -> None:
+def _download(
+    response: HTTPResponse | urllib.error.HTTPError, fd: int, *, size_bytes: int, sha256: str
+) -> None:
     """Stream exactly the frozen size and verify its digest before success."""
     lengths = response.headers.get_all("Content-Length", [])
     encodings = response.headers.get_all("Content-Encoding", [])
@@ -197,7 +202,13 @@ def _download(response: Any, fd: int, *, size_bytes: int, sha256: str) -> None:
 
 
 def _download_segment(
-    response: Any, fd: int, *, size_bytes: int, sha256: str, offset: int, segment_bytes: int
+    response: HTTPResponse | urllib.error.HTTPError,
+    fd: int,
+    *,
+    size_bytes: int,
+    sha256: str,
+    offset: int,
+    segment_bytes: int,
 ) -> None:
     """Write one exactly framed segment; the caller verifies the complete file."""
     end = offset + segment_bytes - 1
@@ -278,10 +289,12 @@ def _reset_material_file(fd: int, *, size_bytes: int, reset_to: int) -> None:
         raise ValueError("material file changed")
 
 
-def _read_response(response: Any, limit: int | None) -> bytes | bytearray:
+def _read_response(
+    response: HTTPResponse | urllib.error.HTTPError, limit: int | None
+) -> bytes | bytearray:
     """Stop at a wire ceiling without interpreting Claim commitment."""
     if limit is None:
-        body = response.read()
+        body: bytes | bytearray = response.read()
         if not isinstance(body, bytes):
             raise ValueError("invalid response stream")
         return body
@@ -302,7 +315,7 @@ def _read_response(response: Any, limit: int | None) -> bytes | bytearray:
             raise ValueError("response exceeds wire ceiling")
 
 
-def _require_wire_ack(response: Any, limit: int | None) -> None:
+def _require_wire_ack(response: HTTPResponse | urllib.error.HTTPError, limit: int | None) -> None:
     """Reject an unconfirmed probe, without claiming cluster compatibility."""
     if limit is not None:
         values = response.headers.get_all("X-DLR-Worker-Claim-Wire-Bytes", [])
@@ -310,7 +323,9 @@ def _require_wire_ack(response: Any, limit: int | None) -> None:
             raise ValueError("wire ceiling was not confirmed")
 
 
-def _read_attempt_proof(response: Any, text_length: int, raw_length: int) -> bytes:
+def _read_attempt_proof(
+    response: HTTPResponse | urllib.error.HTTPError, text_length: int, raw_length: int
+) -> bytes:
     """Transfer a single bounded opaque proof without trusting its contents."""
     if (
         type(text_length) is not int
@@ -371,6 +386,13 @@ def _arm_deadline(deadline_ns: object) -> None:
         raise OSError("timer unavailable")
     if time.clock_gettime_ns(boot_clock) >= deadline_ns:
         raise TimeoutError
+
+
+def _remaining_result_timeout_us(deadline_ns: int) -> int:
+    remaining_ns = deadline_ns - time.clock_gettime_ns(time.CLOCK_BOOTTIME)  # type: ignore[attr-defined, unused-ignore]
+    if remaining_ns < 1_000:
+        raise TimeoutError
+    return min(_RESULT_REQUEST_TIMEOUT_US, remaining_ns // 1_000)
 
 
 def _limit_address_space(value: int) -> None:
@@ -666,16 +688,28 @@ def main() -> int:
                 or not parts.path.endswith("/v4/claim/finalize")
             ):
                 raise ValueError("invalid claim proposal")
+            request_id = data.get("claim_request_id")
+            if request_id is not None:
+                if type(request_id) is not str or re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
+                    raise ValueError("invalid claim request id")
+                request.add_header("X-DLR-Claim-Request-Id", request_id)
             request.add_header("X-DLR-Claim-Proposal", proposal)
+            confirm_until_ns = data.get("claim_confirm_until_ns")
+            if type(confirm_until_ns) is not int or not 0 < confirm_until_ns < 2**63:
+                raise ValueError("invalid claim confirmation deadline")
+            request.add_header("X-DLR-Claim-Confirm-Until-Ns", str(confirm_until_ns))
         if response_limit is not None and not proof_request:
             request.add_header("X-DLR-Worker-Claim-Wire-Bytes", str(response_limit))
         proof = b""
         try:
             if upload is not None:
+                request.add_header(
+                    "X-DLR-Result-Timeout-Us", str(_remaining_result_timeout_us(deadline_ns))
+                )
                 boot_clock = time.CLOCK_BOOTTIME
                 if time.clock_gettime_ns(boot_clock) >= deadline_ns:
                     raise TimeoutError
-            handlers: list[Any] = [_NoRedirect()]
+            handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
             if request.type == "https":
                 context = ssl.create_default_context()
                 if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:

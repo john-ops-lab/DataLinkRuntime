@@ -13,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -43,6 +44,7 @@ from dlr.common.lease_proof_wire_v4 import parse_untrusted_proof, verify_worker_
 from dlr.common.material_transfer_v4 import MATERIAL_SEGMENT_BYTES
 from dlr.common.result_intent_proof_wire_v4 import parse_untrusted_result_intent_proof
 from dlr.common.worker_protocol_v4 import validate_control_url
+from dlr.worker.claim_heartbeat_observation_v4 import current_claim_heartbeat
 
 
 @dataclass(frozen=True)
@@ -565,6 +567,8 @@ def request_claim(
     _collect_request_timing: bool = False,
     _attempt_proof: str | None = None,
     _claim_proposal: str | None = None,
+    _claim_confirm_until_ns: int | None = None,
+    _claim_request_id: str | None = None,
     _absolute_deadline: float | None = None,
     _download: _Download | None = None,
     _material_check: _MaterialCheck | None = None,
@@ -648,7 +652,23 @@ def request_claim(
                 or _cleanup is not None
             )
         )
+        or (
+            _claim_request_id is not None
+            and (
+                _claim_proposal is None
+                or type(_claim_request_id) is not str
+                or re.fullmatch(r"[0-9a-f]{32}", _claim_request_id) is None
+            )
+        )
         or (not _proof_request and generation is None)
+        or (
+            _claim_confirm_until_ns is not None
+            and (
+                _claim_proposal is None
+                or type(_claim_confirm_until_ns) is not int
+                or not 0 < _claim_confirm_until_ns < 2**63
+            )
+        )
         or (
             _download is not None
             and (
@@ -785,6 +805,13 @@ def request_claim(
             ):
                 raise ValueError("sealed request unavailable")
         started = _clock()
+        trace = (
+            current_claim_heartbeat.get()
+            if _proof_request and url.endswith("/v4/proof-heartbeat")
+            else None
+        )
+        if trace is not None:
+            trace.start_transport()
         deadline = started + float(timeout_seconds)
         if _absolute_deadline is not None:
             deadline = min(deadline, _absolute_deadline)
@@ -803,9 +830,11 @@ def request_claim(
                 "response_limit_bytes": _response_limit_bytes,
                 "instance_proof": _instance_proof,
                 "proof_request": _proof_request,
-                "collect_request_timing": _collect_request_timing,
+                "collect_request_timing": _collect_request_timing or trace is not None,
                 "request_attempt_proof": _attempt_proof,
                 "claim_proposal": _claim_proposal,
+                "claim_confirm_until_ns": _claim_confirm_until_ns,
+                "claim_request_id": _claim_request_id,
                 "test_only_plaintext_loopback": _test_only_plaintext_loopback,
                 "attempt_proof_text_length": ATTEMPT_PROOF_TOKEN_TEXT_LENGTH,
                 "attempt_proof_bytes": ATTEMPT_PROOF_BYTES,
@@ -934,6 +963,11 @@ def request_claim(
             ):
                 raise ValueError("invalid request timing")
             request_interval = (request_start_ns, response_end_ns)
+        elif trace is not None:
+            # Read the existing timed proof response. Optional timing never gates its body.
+            status, length, request_start_ns, response_end_ns = struct.unpack(
+                "!IQQQ", _receive(parent, 28, deadline, _cancellation_events)
+            )
         elif _instance_proof is not None and not _proof_request:
             status, proof_length, length = struct.unpack(
                 "!IIQ", _receive(parent, 16, deadline, _cancellation_events)
@@ -961,10 +995,14 @@ def request_claim(
         if not _reap(process, pidfd, deadline, _cancellation_events):
             raise TimeoutError
         reaped = True
-        if _clock() >= deadline:
+        finished = _clock()
+        if finished >= deadline:
             raise TimeoutError
         if process.returncode != 0:
             raise ValueError("child failed")
+        if trace is not None:
+            with suppress(Exception):
+                trace.observe_transport(started, request_start_ns, response_end_ns, finished)
         if _download is not None and (
             (status == 200 and _download.offset is None)
             or (status == 206 and _download.offset is not None)
@@ -1013,7 +1051,13 @@ def request_claim(
         result = ClaimHTTPResult("response", status, raw, proof, request_interval)
     except _StopClaim as stopped:
         result = stopped.result
-    except Exception:
+    except Exception as error:
+        if _claim_request_id is not None:
+            logging.getLogger("dlr.worker.v4.attempt").warning(
+                "fixed Worker Claim finalize transport interrupted: request_id=%s error=%s",
+                _claim_request_id,
+                type(error).__name__,
+            )
         result = ClaimHTTPResult("blocked") if process is None else ClaimHTTPResult("unknown")
     finally:
         if child is not None:
@@ -1084,6 +1128,8 @@ def request_proof(
     _cancellation_events: tuple[threading.Event, ...] = (),
     _cleanup: _Cleanup | None = None,
     _claim_proposal: str | None = None,
+    _claim_confirm_until_ns: int | None = None,
+    _claim_request_id: str | None = None,
 ) -> ClaimHTTPResult:
     """Use the same supervised child for small proof operations, without Claim framing."""
     try:
@@ -1115,6 +1161,8 @@ def request_proof(
         _proof_request=True,
         _attempt_proof=attempt_proof,
         _claim_proposal=_claim_proposal,
+        _claim_confirm_until_ns=_claim_confirm_until_ns,
+        _claim_request_id=_claim_request_id,
         _absolute_deadline=_absolute_deadline,
         _cancellation_events=_cancellation_events,
         _cleanup=_cleanup,

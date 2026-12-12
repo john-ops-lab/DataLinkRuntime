@@ -20,7 +20,6 @@ from sqlalchemy.orm import Session
 
 from dlr.common.config import Settings
 from dlr.common.schema_gate import acquire_migration_gate, try_control_gate
-from dlr.common.schema_version import SCHEMA_REVISION
 from dlr.control.services import control_auth_proof, control_cluster_identity
 from dlr.control.services.control_declaration_v4 import DeploymentDeclaration, read_private_json
 from dlr.control.services.worker_remote_deployment_v4 import require_dedicated_deployment
@@ -34,6 +33,8 @@ W2_CAPACITY_SCHEMA = "0092_issue129_worker_capacity"
 W2_PLACEMENT_SCHEMA = "0093_issue129_worker_placement"
 W3_FOUNDATION_SCHEMA = "0094_issue129_control_ha"
 W3_TAKEOVER_SCHEMA = "0095_issue129_takeover"
+W4_SHARED_STORAGE_SCHEMA = "0096_issue129_shared_storage"
+W4_CLAIM_SCHEMA = "0097_issue129_claim_operations"
 SOURCE_SHA = "a37c9d3e19985acddb1f3e33ff6d3c7337147270"
 F_SOURCE_SHA = "0417b82c4ab6f76aefdf3eafe38327f46cb18358"
 # Verified F build inputs from its original delivery. Product provenance and
@@ -89,8 +90,10 @@ W3_FOUNDATION_SOURCE_SHA = "686f6db768e48a63ca29229a713cf39ecce99a5d"
 _W3_FOUNDATION_RELEASE_SHAS = frozenset({W3_FOUNDATION_SOURCE_SHA})
 W3_TAKEOVER_SOURCE_SHA = "1fc2ca9483a32d607a27cc9942a1a92a29ba68d3"
 _W3_TAKEOVER_RELEASE_SHAS = frozenset({W3_TAKEOVER_SOURCE_SHA})
-_MAX_TRANSITIONS = 12
-_WRITABLE_TRANSITIONS = {4, 5, 6, 7, 8, 9, 10, 11}
+W4_SHARED_STORAGE_SOURCE_SHA = "134a16a42cb4afb60d3f5863b97a4f68b5501381"
+_W4_SHARED_STORAGE_RELEASE_SHAS = frozenset({W4_SHARED_STORAGE_SOURCE_SHA})
+_MAX_TRANSITIONS = 13
+_WRITABLE_TRANSITIONS = {4, 5, 6, 7, 8, 9, 10, 11, 12}
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _FIELDS = {
@@ -163,7 +166,8 @@ def read_intent(
                 W2_PLACEMENT_SCHEMA,
                 W3_FOUNDATION_SCHEMA,
                 W3_TAKEOVER_SCHEMA,
-                SCHEMA_REVISION,
+                W4_SHARED_STORAGE_SCHEMA,
+                W4_CLAIM_SCHEMA,
             )
             or (value["source_schema"], value["source_sha"])
             not in {
@@ -179,6 +183,7 @@ def read_intent(
                 *((W2_PLACEMENT_SCHEMA, sha) for sha in _W2_PLACEMENT_RELEASE_SHAS),
                 *((W3_FOUNDATION_SCHEMA, sha) for sha in _W3_FOUNDATION_RELEASE_SHAS),
                 *((W3_TAKEOVER_SCHEMA, sha) for sha in _W3_TAKEOVER_RELEASE_SHAS),
+                *((W4_SHARED_STORAGE_SCHEMA, sha) for sha in _W4_SHARED_STORAGE_RELEASE_SHAS),
             }
             or type(value["target_sha"]) is not str
             or _SHA.fullmatch(value["target_sha"]) is None
@@ -375,7 +380,7 @@ def _kind(intent: ImageTransition) -> int:
     elif (
         intent.source_schema == W3_TAKEOVER_SCHEMA
         and intent.source_sha in _W3_TAKEOVER_RELEASE_SHAS
-        and intent.target_schema == SCHEMA_REVISION
+        and intent.target_schema == W4_SHARED_STORAGE_SCHEMA
         and intent.target_sha
         not in _F_RELEASE_SHAS
         | _G_RELEASE_SHAS
@@ -390,6 +395,26 @@ def _kind(intent: ImageTransition) -> int:
         | {SOURCE_SHA}
     ):
         return 11
+    elif (
+        intent.source_schema == W4_SHARED_STORAGE_SCHEMA
+        and intent.source_sha in _W4_SHARED_STORAGE_RELEASE_SHAS
+        and intent.target_schema == W4_CLAIM_SCHEMA
+        and intent.target_sha
+        not in _F_RELEASE_SHAS
+        | _G_RELEASE_SHAS
+        | _H_RELEASE_SHAS
+        | _I_RELEASE_SHAS
+        | _J_RELEASE_SHAS
+        | _W1_RELEASE_SHAS
+        | _W2_ROUTING_RELEASE_SHAS
+        | _W2_CAPACITY_RELEASE_SHAS
+        | _W2_PLACEMENT_RELEASE_SHAS
+        | _W3_FOUNDATION_RELEASE_SHAS
+        | _W3_TAKEOVER_RELEASE_SHAS
+        | _W4_SHARED_STORAGE_RELEASE_SHAS
+        | {SOURCE_SHA}
+    ):
+        return 12
     raise TransitionUnavailable("image_transition_pair_unavailable")
 
 
@@ -434,6 +459,7 @@ def _intent_prefix(intent: ImageTransition) -> list[ImageTransition]:
                     9: _W2_PLACEMENT_RELEASE_SHAS,
                     10: _W3_FOUNDATION_RELEASE_SHAS,
                     11: _W3_TAKEOVER_RELEASE_SHAS,
+                    12: _W4_SHARED_STORAGE_RELEASE_SHAS,
                 }.get(kind, frozenset())
                 or item.previous_id != previous.operation_id
                 or previous.target_schema != item.source_schema
@@ -610,7 +636,8 @@ def _revision(session: Session) -> str:
         W2_PLACEMENT_SCHEMA,
         W3_FOUNDATION_SCHEMA,
         W3_TAKEOVER_SCHEMA,
-        SCHEMA_REVISION,
+        W4_SHARED_STORAGE_SCHEMA,
+        W4_CLAIM_SCHEMA,
     ):
         raise TransitionUnavailable("image_transition_schema_unavailable")
     return str(versions[0])
@@ -677,7 +704,8 @@ def _validate_chain(rows: list[Any], intent: ImageTransition) -> Any | None:
             8: W2_PLACEMENT_SCHEMA,
             9: W3_FOUNDATION_SCHEMA,
             10: W3_TAKEOVER_SCHEMA,
-            11: SCHEMA_REVISION,
+            11: W4_SHARED_STORAGE_SCHEMA,
+            12: W4_CLAIM_SCHEMA,
         }.get(index, LEGACY_SCHEMA)
         if (
             row["target_schema"] != expected_schema
@@ -819,7 +847,8 @@ def check(session: Session, intent: ImageTransition, config: Settings) -> str:
         W2_PLACEMENT_SCHEMA,
         W3_FOUNDATION_SCHEMA,
         W3_TAKEOVER_SCHEMA,
-        SCHEMA_REVISION,
+        W4_SHARED_STORAGE_SCHEMA,
+        W4_CLAIM_SCHEMA,
     ):
         _owner_authorized(session, config)
         receipt = (
@@ -854,7 +883,13 @@ def check(session: Session, intent: ImageTransition, config: Settings) -> str:
     _clean(
         session,
         allow_completed_v3=intent.target_schema
-        in (W2_PLACEMENT_SCHEMA, W3_FOUNDATION_SCHEMA, W3_TAKEOVER_SCHEMA, SCHEMA_REVISION),
+        in (
+            W2_PLACEMENT_SCHEMA,
+            W3_FOUNDATION_SCHEMA,
+            W3_TAKEOVER_SCHEMA,
+            W4_SHARED_STORAGE_SCHEMA,
+            W4_CLAIM_SCHEMA,
+        ),
     )
     return "source_checked"
 
@@ -909,7 +944,13 @@ def apply(session: Session, intent: ImageTransition, config: Settings) -> None:
     _clean(
         session,
         allow_completed_v3=intent.target_schema
-        in (W2_PLACEMENT_SCHEMA, W3_FOUNDATION_SCHEMA, W3_TAKEOVER_SCHEMA, SCHEMA_REVISION),
+        in (
+            W2_PLACEMENT_SCHEMA,
+            W3_FOUNDATION_SCHEMA,
+            W3_TAKEOVER_SCHEMA,
+            W4_SHARED_STORAGE_SCHEMA,
+            W4_CLAIM_SCHEMA,
+        ),
     )
     _owner_fence(session, config)
     if revision != intent.source_schema:
@@ -922,7 +963,8 @@ def apply(session: Session, intent: ImageTransition, config: Settings) -> None:
         W2_PLACEMENT_SCHEMA,
         W3_FOUNDATION_SCHEMA,
         W3_TAKEOVER_SCHEMA,
-        SCHEMA_REVISION,
+        W4_SHARED_STORAGE_SCHEMA,
+        W4_CLAIM_SCHEMA,
     ):
         runtime_role = config.worker_v4_database_role
         if runtime_role is None:
@@ -973,7 +1015,7 @@ def apply(session: Session, intent: ImageTransition, config: Settings) -> None:
                 f"ON control_ha_capacity TO {quoted_role}"
             )
         )
-    if intent.target_schema == SCHEMA_REVISION:
+    if intent.target_schema == W4_SHARED_STORAGE_SCHEMA:
         storage_grants = (
             ("SELECT", "control_storage_bindings"),
             ("SELECT, UPDATE", "control_storage_maintenance"),
@@ -989,6 +1031,15 @@ def apply(session: Session, intent: ImageTransition, config: Settings) -> None:
             session.execute(text(f"REVOKE ALL ON {tables} FROM PUBLIC, {quoted_role}"))
             if rights:
                 session.execute(text(f"GRANT {rights} ON {tables} TO {quoted_role}"))
+    if intent.target_schema == W4_CLAIM_SCHEMA:
+        session.execute(text(f"REVOKE ALL ON claim_operations_v4 FROM PUBLIC, {quoted_role}"))
+        session.execute(
+            text(
+                "GRANT SELECT, INSERT, DELETE, UPDATE (proposal_digest, response_ciphertext, "
+                "wire_size, prepare_until, state, attempt_id, retain_until, updated_at) "
+                f"ON claim_operations_v4 TO {quoted_role}"
+            )
+        )
     changed = session.execute(
         text("""
         UPDATE control_cluster_authority SET image_digest=:target, schema_revision=:schema

@@ -93,6 +93,14 @@ def _process(request: Request) -> ControlProcess:
     return process
 
 
+def _anticipate_claim(request: Request, process: ControlProcess) -> None:
+    from dlr.control.services.claim_coordinator_v4 import ClaimCoordinator
+
+    coordinator = getattr(request.app.state, "claim_coordinator_v4", None)
+    if isinstance(coordinator, ClaimCoordinator):
+        coordinator.anticipate_claim(process)
+
+
 def _proved_identity(request: Request, worker_id: int) -> tuple[str, UUID, int, str]:
     credential, instance = _identity(request, worker_id)
     generation_text = _one_header(request, "x-dlr-worker-generation")
@@ -298,6 +306,8 @@ async def ready(request: Request, worker_id: int, session: DbSession) -> JSONRes
     except Exception:  # noqa: BLE001 - a failed commit or observation remains unknown
         _rollback(session)
         raise _error(503) from None
+    with suppress(Exception):
+        _anticipate_claim(request, _process(request))
     return JSONResponse(
         {"capacity_state": state, "instance_generation": generation}, headers=_HEADERS
     )
@@ -352,6 +362,8 @@ async def capacity(request: Request, worker_id: int, session: DbSession) -> JSON
     except Exception:
         _rollback(session)
         raise _error(503) from None
+    with suppress(Exception):
+        _anticipate_claim(request, _process(request))
     return JSONResponse({"capacity_version": version}, headers=_HEADERS)
 
 

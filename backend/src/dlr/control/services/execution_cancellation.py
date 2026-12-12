@@ -14,10 +14,13 @@ from dlr.control.models import (
     AdapterExecutionSlot,
     EventDelivery,
     EventReceipt,
+    EventSubscription,
     Execution,
     ExecutionAttempt,
     ExecutionInfrastructureIncident,
     ExecutionOutbox,
+    SourceCheckpoint,
+    SyncBatch,
     WorkerCapacities,
     WorkerResourceReservation,
 )
@@ -136,30 +139,63 @@ def lock_execution_tail(session: Session, execution: Execution) -> ExecutionLock
 
 def lock_reserved_subscription_scope(session: Session, execution_id: int) -> None:
     """Lock the T2 custody prefix after Adapter and before admission counters."""
-    from dlr.control.services.subscription_delivery import _delivery_context, _quotas
+    from dlr.control.models.subscription_business_batch import SubscriptionExecutionBatch
+    from dlr.control.services.subscription_delivery import _quotas, lock_subscription
 
-    delivery_ids = list(
-        session.scalars(
-            select(EventDelivery.id)
-            .join(EventReceipt, EventReceipt.id == EventDelivery.receipt_id)
-            .where(
-                or_(
-                    EventDelivery.execution_id == execution_id,
-                    EventDelivery.batch_execution_id == execution_id,
-                )
-            )
-            .order_by(EventReceipt.id, EventDelivery.id)
+    deliveries = session.execute(
+        select(
+            EventDelivery.id,
+            EventReceipt.id,
+            EventReceipt.subscription_id,
+            EventReceipt.source_epoch,
+            EventReceipt.shard,
+            EventReceipt.batch_id,
         )
-    )
-    if not delivery_ids:
+        .join(EventReceipt, EventReceipt.id == EventDelivery.receipt_id)
+        .where(
+            or_(
+                EventDelivery.execution_id == execution_id,
+                EventDelivery.batch_execution_id == execution_id,
+            )
+        )
+        .order_by(EventReceipt.id, EventDelivery.id)
+    ).all()
+    if not deliveries:
         # Ordinary Execution has no T2 custody prefix.
         return
-    _, subscription, _, _, _ = _delivery_context(
-        session, delivery_ids[0], execution_batch_id=execution_id
-    )
-    for delivery_id in delivery_ids[1:]:
-        _delivery_context(session, delivery_id)
-    _quotas(session, subscription.id)
+    subscriptions: dict[int, EventSubscription] = {}
+    checkpoints: set[tuple[int, str, str]] = set()
+    batches: set[int] = set()
+    execution_batches: set[int] = set()
+    for delivery_id, receipt_id, subscription_id, epoch, shard, batch_id in deliveries:
+        if subscription_id not in subscriptions:
+            subscriptions[subscription_id] = lock_subscription(session, subscription_id)[1]
+        checkpoint_key = (subscription_id, epoch, shard)
+        if checkpoint_key not in checkpoints:
+            session.scalar(
+                select(SourceCheckpoint.id)
+                .where(
+                    SourceCheckpoint.subscription_id == subscription_id,
+                    SourceCheckpoint.source_epoch == epoch,
+                    SourceCheckpoint.shard == shard,
+                )
+                .with_for_update()
+            )
+            checkpoints.add(checkpoint_key)
+        if batch_id is not None and batch_id not in batches:
+            session.scalar(select(SyncBatch.id).where(SyncBatch.id == batch_id).with_for_update())
+            batches.add(batch_id)
+        if execution_id not in execution_batches:
+            session.scalar(
+                select(SubscriptionExecutionBatch.execution_id)
+                .where(SubscriptionExecutionBatch.execution_id == execution_id)
+                .with_for_update()
+            )
+            execution_batches.add(execution_id)
+        # Preserve receipt-before-delivery order; shared scope rows stay locked.
+        for model, row_id in ((EventReceipt, receipt_id), (EventDelivery, delivery_id)):
+            session.scalar(select(model.id).where(model.id == row_id).with_for_update())
+    _quotas(session, subscriptions[deliveries[-1][2]].id)
 
 
 def lock_execution_in_admission_order(

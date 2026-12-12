@@ -787,3 +787,22 @@ def test_large_candidate_suffix_is_not_loaded_before_byte_bounded_prefix(
     assert len(body_queries) == 1
     assert "event_deliveries.id IN" in body_queries[0]
     assert "event_receipts.source_raw_body" not in body_queries[0]
+
+
+def test_new_batch_retention_does_not_wait_for_busy_quota(batch_world, session_factory):
+    with session_factory.begin() as session:
+        ids, execution = produce(session, batch_world)
+        execution_id = execution.id
+    with session_factory.begin() as concurrent, session_factory.begin() as sweeper:
+        concurrent.get(SubscriptionQuota, "global", with_for_update=True)
+        sweeper.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        result = batch.cleanup_batches(sweeper, batch_world["sub"])
+        assert result == {
+            "members": 0,
+            "batches": 0,
+            "standalone_deliveries": 0,
+            "bytes_released": 0,
+        }
+    with session_factory() as session:
+        assert session.get(SubscriptionExecutionBatch, execution_id).member_count == len(ids)
+        assert facts(session, batch_world).pending_count == 0

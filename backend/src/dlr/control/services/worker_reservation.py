@@ -4,9 +4,9 @@ from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from uuid import UUID
 
-from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException
 
 from dlr.common import builtin_wheel_v4, managed_files_v4
 from dlr.common.cpu_accounting import CPU_ACCOUNTING_VERSION
@@ -45,6 +45,7 @@ from dlr.control.services.execution_cancellation import (
     lock_incidents_and_outbox,
     lock_reserved_subscription_scope,
 )
+from dlr.control.services.worker_lease_candidates_v4 import LeaseObservation
 from dlr.control.services.worker_stage_capability_v4 import execution_block_reason
 
 MAX_CANDIDATES = 100
@@ -379,7 +380,7 @@ def reserve_execution(
     return None
 
 
-def held_valid(
+def _held_observation(
     session: Session,
     execution: Execution,
     worker: Worker,
@@ -388,7 +389,7 @@ def held_valid(
     pool: WorkerPool | None,
     *,
     now: datetime,
-) -> bool:
+) -> LeaseObservation:
     if (
         reservation is None
         or capacity is None
@@ -409,17 +410,37 @@ def held_valid(
             and reservation.envelope_fingerprint != capacity.envelope_fingerprint
         )
     ):
-        return False
+        return "invalid"
     snapshot = worker_pool.stored_snapshot(execution.route_snapshot)
     profile = _profile(execution)
     charge = worker_capacity.charge(profile)
     if any(getattr(reservation, name) != getattr(charge, name) for name in RESOURCE_DIMENSIONS):
-        return False
-    environment = worker_capacity.eligible_environment(session, worker, capacity, profile, now=now)
+        return "invalid"
+    environment, observation = worker_capacity.inspect_environment(
+        session, worker, capacity, profile, now=now
+    )
+    if (
+        snapshot is None
+        or environment is None
+        or _ineligible_reason(session, execution, snapshot, pool, worker, environment) is not None
+    ):
+        return "invalid"
+    return observation
+
+
+def held_valid(
+    session: Session,
+    execution: Execution,
+    worker: Worker,
+    capacity: WorkerCapacities | None,
+    reservation: WorkerResourceReservation | None,
+    pool: WorkerPool | None,
+    *,
+    now: datetime,
+) -> bool:
     return (
-        snapshot is not None
-        and environment is not None
-        and _ineligible_reason(session, execution, snapshot, pool, worker, environment) is None
+        _held_observation(session, execution, worker, capacity, reservation, pool, now=now)
+        == "confirmed"
     )
 
 
@@ -455,7 +476,10 @@ def invalidate_held(session: Session, execution_id: int) -> bool:
     now = worker_availability.current_time(session)
     adapter = session.get(Adapter, execution.adapter_id)
     if (
-        held_valid(session, execution, worker, capacity, reservation, pool, now=now)
+        # An older scan cannot grant a Claim or revoke an otherwise valid hold
+        # on the strength of an inconclusive read. The next scan gets a fresh xid.
+        _held_observation(session, execution, worker, capacity, reservation, pool, now=now)
+        in {"confirmed", "newer_writer"}
         and adapter is not None
         and execution_block_reason(session, adapter, execution) is None
     ):

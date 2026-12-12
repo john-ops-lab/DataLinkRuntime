@@ -8,8 +8,11 @@ import struct
 import sys
 from contextlib import closing
 
+from dlr.common.worker_protocol_v4 import V4_RESULT_REQUEST_SECONDS
 from dlr.control.services.claim_child_v4 import _clock, _read_exact, _read_frame, _restrict
 
+# A ready, unassigned child holds a slot for at most five seconds.
+# The separate request budget starts with the request, never with preloading.
 IDLE_SECONDS = 5.0
 
 
@@ -78,8 +81,10 @@ def main() -> int:
             os.environ["DLR_WORKER_V4_CONTROL_SLOTS"] = "2"
             from dlr.control.services.result_child_v4 import _run
 
-            channel.settimeout(min(5.0, request["control_deadline"] - _clock()))
-            _run(channel, address_space, _first_request=request)
+            channel.settimeout(
+                min(V4_RESULT_REQUEST_SECONDS, request["control_deadline"] - _clock())
+            )
+            _run(channel, address_space, _first_request=request, _envelope=envelope)
         return 0
     except BaseException:
         return 1

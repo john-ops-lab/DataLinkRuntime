@@ -72,6 +72,7 @@ def _maintenance_main(args: list[str]) -> int:
             "placement",
             "foundation",
             "takeover",
+            "shared-storage",
         )
         accepted = [
             required | {f"--{name}-{part}" for name in levels[:n] for part in ("source", "intent")}

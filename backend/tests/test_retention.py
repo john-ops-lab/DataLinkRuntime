@@ -2,21 +2,26 @@
 
 import logging
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from dlr.common.config import settings
 from dlr.control.models import (
     AdapterExecutionAdmission,
+    ClaimOperationV4,
     Execution,
     ExecutionIdempotencyRecord,
+    ExecutionInfrastructureIncident,
     ExecutionOutbox,
     GlobalExecutionAdmission,
 )
-from dlr.control.services import admission
+from dlr.control.services import admission, retention
 from dlr.control.services.retention import (
     RetentionPolicy,
     _delete_batch,
@@ -85,6 +90,127 @@ def _add_rabbit_terminal(
     session.add(execution)
     session.flush()
     return execution
+
+
+def test_claim_recovery_expires_only_after_settlement_and_retention(
+    api_client, session_factory, monkeypatch
+):
+    adapter = create_adapter(api_client, name="claim-recovery-retention")
+    version = save_version(api_client, adapter["id"])
+    now = datetime.now(UTC)
+    old = now - timedelta(days=9)
+    monkeypatch.setattr(settings, "execution_retention_task_days", 7)
+    monkeypatch.setattr(settings, "execution_retention_batch_size", 2)
+    with session_factory.begin() as session:
+        ids = []
+        for created, released, expires in (
+            (old, old, old),
+            (now, now, old),
+            (old, old, now + timedelta(days=1)),
+            (old, None, old),
+            (old, old, old),
+        ):
+            execution = _add_rabbit_terminal(
+                session,
+                adapter_id=adapter["id"],
+                version_id=version["id"],
+                created_at=created,
+                admission_released_at=released,
+            )
+            ids.append(execution.id)
+            session.add(
+                ClaimOperationV4(
+                    worker_id=1,
+                    worker_instance_id=uuid4(),
+                    worker_instance_generation=1,
+                    message_id=uuid4(),
+                    execution_id=execution.id,
+                    dispatch_generation=1,
+                    proposal_digest=uuid4().hex * 2,
+                    request_digest="c" * 64,
+                    response_ciphertext="retention-fixture",
+                    state="prepared",
+                    wire_size=1,
+                    prepare_until=old,
+                    retain_until=expires,
+                )
+            )
+        # The last offer has no Attempt but still has unresolved delivery custody.
+        session.add(ExecutionInfrastructureIncident(execution_id=ids[-1], kind="delivery_unknown"))
+    # A late redelivery already owns the offer. Neither sweep may wait on it
+    # while holding the parent, and the parent must survive a skipped offer.
+    with session_factory.begin() as delivery, session_factory() as gc:
+        delivery.execute(
+            select(ClaimOperationV4)
+            .where(ClaimOperationV4.execution_id == ids[0])
+            .with_for_update()
+        ).all()
+        gc.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        retention._expire_claim_page(gc, 10, None)
+        gc.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        assert _delete_batch(gc, [ids[0]]) == 0
+        assert gc.get(Execution, ids[0]) is not None
+        assert gc.scalar(select(ClaimOperationV4).where(ClaimOperationV4.execution_id == ids[0]))
+    with session_factory() as session:
+        report = cleanup_execution_retention(session, now=now)
+        assert (report.deleted, report.failures) == (1, 0)
+        assert set(session.scalars(select(Execution.id))) == set(ids[1:])
+        assert set(session.scalars(select(ClaimOperationV4.execution_id))) == set(ids[2:])
+        # A stale selection must preserve the open window, Admission and incident evidence.
+        assert _delete_batch(session, ids[2:]) == 0
+
+
+def test_claim_retention_lock_timeout_does_skip_only_its_page(
+    api_client, session_factory, monkeypatch
+):
+    adapter = create_adapter(api_client, name="retention-claim-lock-timeout")
+    version = save_version(api_client, adapter["id"])
+    now = datetime.now(UTC)
+    old = now - timedelta(days=8)
+    monkeypatch.setattr(settings, "execution_retention_task_days", 7)
+    monkeypatch.setattr(settings, "execution_retention_task_max_per_adapter", 100)
+    with session_factory.begin() as session:
+        _add_execution(
+            session,
+            adapter_id=adapter["id"],
+            version_id=version["id"],
+            trigger="manual",
+            status="succeeded",
+            created_at=old,
+        )
+
+    def locked(*_args, **_kwargs):
+        raise OperationalError("lock", {}, SimpleNamespace(sqlstate="55P03"))
+
+    monkeypatch.setattr(retention, "_expire_claim_page", locked)
+    with session_factory() as session:
+        report = cleanup_execution_retention(session, now=now)
+        assert report.deleted == 1
+        assert report.failures == 0
+
+
+def test_claim_retention_authority_failure_still_stops_cycle(
+    api_client, session_factory, monkeypatch
+):
+    adapter = create_adapter(api_client, name="retention-claim-authority")
+    version = save_version(api_client, adapter["id"])
+    now = datetime.now(UTC)
+    with session_factory.begin() as session:
+        _add_execution(
+            session,
+            adapter_id=adapter["id"],
+            version_id=version["id"],
+            trigger="manual",
+            status="succeeded",
+            created_at=now - timedelta(days=8),
+        )
+
+    def revoked(*_args, **_kwargs):
+        raise RuntimeError("Control authority unavailable")
+
+    monkeypatch.setattr(retention, "_expire_claim_page", revoked)
+    with session_factory() as session, pytest.raises(RuntimeError, match="Control authority"):
+        cleanup_execution_retention(session, now=now)
 
 
 def test_cleanup_applies_per_trigger_counts_and_preserves_active_rows(

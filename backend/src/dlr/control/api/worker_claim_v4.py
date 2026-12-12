@@ -2,21 +2,35 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
+import logging
 import re
+from uuid import UUID
 
-from anyio import to_thread
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import text
 
 from dlr.common.config import settings
-from dlr.control.api.worker_instance_v4 import _HEADERS, _one_header, _process, _proved_identity
-from dlr.control.services.claim_coordinator_v4 import ClaimCapacityBusy, ClaimCoordinator
-from dlr.control.services.control_claim_peer import ClaimPeer
+from dlr.control.api.worker_cleanup_v4 import _read_json
+from dlr.control.api.worker_instance_v4 import (
+    _HEADERS,
+    DbSession,
+    _one_header,
+    _process,
+    _proved_identity,
+)
+from dlr.control.services import claim_disposition_v4, worker_lease_candidates_v4
+from dlr.control.services.claim_child_v4 import _clock
+from dlr.control.services.claim_coordinator_v4 import (
+    ClaimCapacityBusy,
+    ClaimCoordinator,
+    ClaimFinalizeTrace,
+)
 from dlr.control.services.dispatch import deserialize_dispatch_message
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 _MAX_DISPATCH_BYTES = 16_384
 
@@ -47,6 +61,100 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def _invalid_constant(_value: str) -> None:
     raise ValueError("invalid constant")
+
+
+def _confirmation_request_cutoff(request: Request) -> tuple[float, int]:
+    raw = _one_header(request, "x-dlr-claim-confirm-until-ns")
+    if re.fullmatch(r"[1-9][0-9]{18}", raw) is None:
+        raise _error(422)
+    now = _clock()
+    until_ns = int(raw)
+    if until_ns >= 2**63:
+        raise _error(422)
+    # The signed time belongs to the database. Bound local IO immediately,
+    # then narrow it in the admitted child against that same clock.
+    return now + 5.0, until_ns
+
+
+@router.post("/api/workers/{worker_id}/v4/claim/disposition")
+async def disposition(request: Request, worker_id: int, session: DbSession) -> Response:
+    credential, instance, generation, proof = _proved_identity(request, worker_id)
+    if any(
+        request.headers.getlist(name)
+        for name in (
+            "x-dlr-worker-claim-wire-bytes",
+            "x-dlr-claim-proposal",
+            "x-dlr-claim-request-id",
+            "x-dlr-worker-attempt-proof",
+            "x-dlr-claim-confirm-until-ns",
+        )
+    ):
+        raise _error(422)
+    try:
+        message = deserialize_dispatch_message(await _read_json(request))
+        if (
+            message.target_worker_id != worker_id
+            or message.message_id.int == 0
+            or max(message.execution_id, message.adapter_id, message.dispatch_generation) >= 2**63
+        ):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise _error(422) from None
+
+    def observe() -> bool:
+        process = _process(request)
+        deadline = _clock() + 5.0
+        try:
+            session.execute(text("SET LOCAL lock_timeout = '1s'"))
+            session.execute(text("SET LOCAL statement_timeout = '2s'"))
+            fence = process.worker_fence(session, request_deadline=deadline)
+            authority = process.worker_proof_authority(session, request_deadline=deadline)
+
+            def verified_identity() -> UUID:
+                return worker_lease_candidates_v4.validate_current_proof(
+                    session,
+                    worker_id=worker_id,
+                    credential=credential,
+                    instance_id=instance,
+                    generation=generation,
+                    token=proof,
+                    authority=authority,
+                ).worker_identity_id
+
+            identity = verified_identity()
+            known = claim_disposition_v4.discarded_delivery(
+                session,
+                message,
+                worker_id=worker_id,
+                identity=identity,
+            )
+            fence.check()
+            if known and verified_identity() != identity:
+                raise worker_lease_candidates_v4.LeaseCandidateError("Worker identity changed")
+        finally:
+            # Including lock release: an uncertain read cannot acknowledge anything.
+            session.rollback()
+        process.check_authority(request_deadline=deadline)
+        return known
+
+    try:
+        known = await run_in_threadpool(observe)
+    except worker_lease_candidates_v4.LeaseCandidateError:
+        raise _error(409) from None
+    except Exception:
+        raise _error(503) from None
+    if not known:
+        return Response(status_code=204, headers=_HEADERS)
+    return JSONResponse(
+        {
+            "message_id": str(message.message_id),
+            "execution_id": message.execution_id,
+            "dispatch_generation": message.dispatch_generation,
+            "decision": "ACK_NOOP",
+            "reason": "stale_generation",
+        },
+        headers=_HEADERS,
+    )
 
 
 @router.post("/api/workers/{worker_id}/v4/claim/prepare")
@@ -108,49 +216,70 @@ async def prepare(request: Request, worker_id: int) -> Response:
 
 @router.post("/api/workers/{worker_id}/v4/claim/finalize")
 async def finalize(request: Request, worker_id: int) -> JSONResponse:
+    trace = ClaimFinalizeTrace()
+    values = request.headers.getlist("x-dlr-claim-request-id")
+    if len(values) == 1 and re.fullmatch(r"[0-9a-f]{32}", values[0]):
+        trace.request_id = values[0]
+    status = 500
+    try:
+        response = await _finalize(request, worker_id, trace)
+        status = response.status_code
+        return response
+    except HTTPException as error:
+        status = error.status_code
+        raise
+    finally:
+        logger.log(
+            logging.INFO if status == 200 else logging.WARNING,
+            "Control Claim finalize HTTP: request_id=%s worker_id=%d slot=%s path=%s "
+            "status=%d phase=%s decision=%s reason=%s detail=%s execution_id=%s "
+            "dispatch_generation=%s current_dispatch_generation=%s pg_pid=%s",
+            trace.request_id,
+            worker_id,
+            settings.control_ha_slot or "single",
+            trace.path,
+            status,
+            trace.phase,
+            trace.decision,
+            trace.reason,
+            trace.detail,
+            trace.execution_id,
+            trace.dispatch_generation,
+            trace.current_dispatch_generation,
+            trace.pg_pid,
+        )
+
+
+async def _finalize(request: Request, worker_id: int, trace: ClaimFinalizeTrace) -> JSONResponse:
     credential, instance, generation, instance_proof = _proved_identity(request, worker_id)
+    trace.phase = "proposal_header"
     token = _one_header(request, "x-dlr-claim-proposal")
     if re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is None or any(
         key in request.query_params for key in ("claim_token", "proposal", "instance_proof")
     ):
         raise _error(422)
+    trace.phase = "request_body"
     async for chunk in request.stream():
         if chunk:
             raise _error(422)
+    trace.phase = "confirmation_cutoff"
+    request_deadline, confirm_until_ns = _confirmation_request_cutoff(request)
+    trace.phase = "coordinator"
     try:
-        slot = settings.control_ha_slot
-        if slot is not None and token[0] not in ("a", "b"):
-            raise ValueError("Claim slot unavailable")
-        if slot is not None and token[0] != slot:
-            process = _process(request)
-            process.check_authority()
-            peer = getattr(request.app.state, "control_claim_peer", None)
-            if not isinstance(peer, ClaimPeer) or request.headers.getlist("x-dlr-claim-forwarded"):
-                raise ValueError("Claim peer unavailable")
-
-            def forward() -> str:
-                return peer.finalize(
-                    worker_id,
-                    proposal=token,
-                    credential=credential,
-                    instance=str(instance),
-                    generation=generation,
-                    instance_proof=instance_proof,
-                )
-
-            async with asyncio.timeout(4.0):
-                proof = await to_thread.run_sync(forward, abandon_on_cancel=True)
-            process.check_authority()
-        else:
-            proof = await run_in_threadpool(
-                _coordinator(request).finalize,
-                token=token,
-                worker_id=worker_id,
-                instance_id=instance,
-                generation=generation,
-                credential=credential,
-                instance_proof=instance_proof,
-            )
+        proof = await run_in_threadpool(
+            _coordinator(request).finalize,
+            token=token,
+            worker_id=worker_id,
+            instance_id=instance,
+            generation=generation,
+            credential=credential,
+            instance_proof=instance_proof,
+            process=_process(request),
+            request_deadline=request_deadline,
+            confirm_until_ns=confirm_until_ns,
+            trace=trace,
+        )
     except Exception:  # noqa: BLE001 - final commit may already have completed
         raise _error(503) from None
+    trace.phase = "confirmed"
     return JSONResponse({"attempt_proof": proof}, headers=_HEADERS)

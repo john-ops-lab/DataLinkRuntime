@@ -20,10 +20,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException
 
 from dlr.common.bigfields import truncate_utf8
 from dlr.common.config import settings
@@ -713,7 +713,12 @@ class V4AttemptAuthority:
 
 
 def _lock_attempt_context(
-    session: Session, worker_id: int, attempt_id: int, *, existing_only: bool = False
+    session: Session,
+    worker_id: int,
+    attempt_id: int,
+    *,
+    existing_only: bool = False,
+    lock_adapter: bool = True,
 ) -> tuple[Execution, Adapter, ExecutionAttempt, AdapterExecutionSlot]:
     execution_id = session.scalar(
         select(ExecutionAttempt.execution_id).where(ExecutionAttempt.id == attempt_id)
@@ -731,7 +736,7 @@ def _lock_attempt_context(
     if existing_only and dispatch_backend != "rabbitmq":
         raise domain_error(409, "attempt_backend_invalid", "Attempt backend is incompatible")
     if dispatch_backend == "rabbitmq":
-        if requires_reservation:
+        if requires_reservation and lock_adapter:
             from dlr.control.services.execution_cancellation import lock_reserved_subscription_scope
 
             if (
@@ -740,7 +745,7 @@ def _lock_attempt_context(
             ):
                 raise domain_error(404, "adapter_not_found", "Adapter not found")
             lock_reserved_subscription_scope(session, execution_id)
-        if existing_only:
+        if existing_only and lock_adapter:
             adapter = session.get(
                 Adapter, int(adapter_id), with_for_update=True, populate_existing=True
             )
@@ -757,13 +762,16 @@ def _lock_attempt_context(
             )
             if adapter_counter is None or global_counter is None:
                 raise domain_error(409, "admission_state_invalid", "Admission state unavailable")
-        elif admission.lock_admission_scope(session, int(adapter_id)) is None:
+        elif not existing_only and admission.lock_admission_scope(session, int(adapter_id)) is None:
             raise domain_error(404, "adapter_not_found", "Adapter not found")
     execution = session.get(Execution, execution_id, with_for_update=True, populate_existing=True)
     if execution is None:
         raise domain_error(404, "execution_not_found", "Execution not found")
     adapter = session.get(
-        Adapter, execution.adapter_id, with_for_update=True, populate_existing=True
+        Adapter,
+        execution.adapter_id,
+        with_for_update=lock_adapter,
+        populate_existing=True,
     )
     if adapter is None:
         raise domain_error(404, "adapter_not_found", "Adapter not found")

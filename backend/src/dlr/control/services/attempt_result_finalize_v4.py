@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -17,7 +18,6 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import HTTPException
 from sqlalchemy import BigInteger, event, literal_column, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -75,6 +75,8 @@ from dlr.control.services.worker_lease_candidates_v4 import (
 )
 from dlr.control.services.worker_lease_proof_v4 import _timestamp
 
+logger = logging.getLogger(__name__)
+
 
 class ResultFinalizeRejected(Exception):
     """The uncommitted mutation was rejected and rollback was confirmed."""
@@ -86,6 +88,10 @@ class ResultFinalizeUnknown(Exception):
 
 class ResultReceiptUnavailable(Exception):
     """The committed result receipt could not be safely confirmed."""
+
+
+class ResultNotCommitted(ResultReceiptUnavailable):
+    """The exact result intent exists but has no committed finalization."""
 
 
 @dataclass(frozen=True)
@@ -217,6 +223,8 @@ def finalize_unconfirmed_result(
     _control: ResultControlFence | None = None,
 ) -> None:
     """Finalize a timely-bound result; the commit still needs separate observation."""
+    from fastapi import HTTPException
+
     try:
         if (
             type(context) is not ResultIntentContext
@@ -245,10 +253,23 @@ def finalize_unconfirmed_result(
             def on_commit(_session: Session) -> None:
                 nonlocal commit_started
                 commit_started = True
+                logger.info(
+                    "result finalize commit started: worker_id=%s attempt_id=%s",
+                    frozen.worker_id,
+                    frozen.attempt_id,
+                )
                 if gate is not None:
                     gate.check()
 
+            def on_committed(_session: Session) -> None:
+                logger.info(
+                    "result finalize committed: worker_id=%s attempt_id=%s",
+                    frozen.worker_id,
+                    frozen.attempt_id,
+                )
+
             event.listen(session, "before_commit", on_commit)
+            event.listen(session, "after_commit", on_committed)
             checks: _IntentChecks | None = None
 
             def check() -> None:
@@ -383,13 +404,28 @@ def observe_committed_result(
             raise ValueError
         action = _freeze_action(context, max_body_bytes)
         frozen = replace(context, action=action)
+        logger.info(
+            "result observer entered: worker_id=%s attempt_id=%s intent_id=%s",
+            frozen.worker_id,
+            frozen.attempt_id,
+            ref.intent_id,
+        )
         with factory() as session:
             gate = None
             if _control is not None:
                 gate, authority = _control_authority(session, _control)
                 frozen = replace(frozen, authority=authority)
+            logger.info(
+                "result observer authority checked: worker_id=%s attempt_id=%s",
+                frozen.worker_id,
+                frozen.attempt_id,
+            )
             execution, _adapter, terminal, slot = attempt._lock_attempt_context(
-                session, frozen.worker_id, frozen.attempt_id, existing_only=True
+                session,
+                frozen.worker_id,
+                frozen.attempt_id,
+                existing_only=True,
+                lock_adapter=False,
             )
             state = validate_v4_attempt_locked(
                 session,
@@ -402,8 +438,14 @@ def observe_committed_result(
                 instance_generation=frozen.generation,
                 action=frozen.action,
             )
-            if state != "terminal":
+            if state not in {"active", "terminal"}:
                 raise ValueError
+            logger.info(
+                "result observer identity checked: worker_id=%s attempt_id=%s state=%s",
+                frozen.worker_id,
+                frozen.attempt_id,
+                state,
+            )
             instance = validate_current_proof(
                 session,
                 worker_id=frozen.worker_id,
@@ -412,6 +454,7 @@ def observe_committed_result(
                 generation=frozen.generation,
                 token=frozen.instance_proof,
                 authority=frozen.authority,
+                allow_one_renewal=True,
             )
             lease = session.scalar(
                 select(AttemptLeaseCandidateV4)
@@ -428,10 +471,14 @@ def observe_committed_result(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
+            if row is None or row.intent_id != ref.intent_id:
+                raise ValueError
+            if row.finalization_id is None:
+                raise ResultNotCommitted("result not committed")
+            if state != "terminal":
+                raise ValueError
             if (
-                row is None
-                or row.intent_id != ref.intent_id
-                or type(row.finalization_id) is not UUID
+                type(row.finalization_id) is not UUID
                 or row.finalization_id.int == 0
                 or type(row.finalization_xid) is not int
                 or row.finalization_xid != row.writer_xid
@@ -441,6 +488,11 @@ def observe_committed_result(
             ):
                 raise ValueError
             _already_committed(session, row)
+            logger.info(
+                "result observer committed rows checked: worker_id=%s attempt_id=%s",
+                frozen.worker_id,
+                frozen.attempt_id,
+            )
             terminal_xid = session.scalar(
                 select(literal_column("execution_attempts.xmin::text::bigint", type_=BigInteger()))
                 .select_from(ExecutionAttempt)
@@ -453,21 +505,35 @@ def observe_committed_result(
             )
             body_mac = _body_mac(frozen, max_body_bytes)
             now = worker_availability.current_time(session)
+            observed_at = attestation.observed_at
             worker_credentials._confirm_runtime_credential_at_locked(
                 session, frozen.worker_id, frozen.credential, now
             )
-            _check_instance_at(instance, frozen.authority, frozen.instance_proof, now)
+            validate_current_proof(
+                session,
+                worker_id=frozen.worker_id,
+                credential=frozen.credential,
+                instance_id=frozen.instance_id,
+                generation=frozen.generation,
+                token=frozen.instance_proof,
+                authority=frozen.authority,
+                allow_one_renewal=True,
+            )
             if (
-                terminal_xid != row.finalization_xid % 2**32
+                now < observed_at
+                or now >= row.proof_before
+                or terminal_xid != row.finalization_xid % 2**32
                 or execution_xid != row.finalization_xid % 2**32
                 or not _receipt_matches_after_heartbeat(row, frozen, lease, instance, body_mac)
                 or not verify_attempt_lease_proof(
                     token=frozen.attempt_proof,
                     key=frozen.authority.key,
                     binding=_binding(lease, frozen.authority),
-                    database_now=now,
+                    database_now=observed_at,
                 )
-                or not verify_result_attestation(row, frozen.authority, attestation, now=now)
+                or not verify_result_attestation(
+                    row, frozen.authority, attestation, now=observed_at
+                )
             ):
                 raise ValueError
             receipt = ResultReceipt(
@@ -476,6 +542,11 @@ def observe_committed_result(
                 row.finalization_id,
                 terminal.status,
                 execution.status,
+            )
+            logger.info(
+                "result observer proofs checked: worker_id=%s attempt_id=%s",
+                frozen.worker_id,
+                frozen.attempt_id,
             )
             if observation_nonce is not None:
                 if gate is None:
@@ -492,9 +563,27 @@ def observe_committed_result(
                 )
             if gate is not None:
                 gate.check()
+            logger.info(
+                "result observer receipt signed: worker_id=%s attempt_id=%s",
+                frozen.worker_id,
+                frozen.attempt_id,
+            )
             session.rollback()
             return receipt
-    except Exception:
+    except ResultNotCommitted:
+        logger.info(
+            "result observer not committed: worker_id=%s attempt_id=%s",
+            context.worker_id,
+            context.attempt_id,
+        )
+        raise
+    except Exception as error:
+        logger.warning(
+            "result observer rejected: worker_id=%s attempt_id=%s error=%s",
+            context.worker_id,
+            context.attempt_id,
+            type(error).__name__,
+        )
         raise ResultReceiptUnavailable("result receipt unavailable") from None
 
 
@@ -564,5 +653,54 @@ def observe_committed_result_from_token(
             _control=control,
             observation_nonce=receipt_nonce,
         )
+    except ResultNotCommitted:
+        raise
     except Exception:
         raise ResultReceiptUnavailable("result receipt unavailable") from None
+
+
+def finalize_or_observe_result_from_token(
+    factory: sessionmaker[Session],
+    context: ResultIntentContext,
+    ref: ResultIntentRef,
+    token: object,
+    *,
+    observation_nonce: UUID,
+    receipt_nonce: UUID,
+    control: ResultControlFence,
+    max_body_bytes: int,
+) -> ResultReceipt:
+    """Reuse a committed result by ID; mutate only an exact uncommitted intent."""
+    try:
+        return observe_committed_result_from_token(
+            factory,
+            context,
+            ref,
+            token,
+            observation_nonce=observation_nonce,
+            receipt_nonce=receipt_nonce,
+            control=control,
+            max_body_bytes=max_body_bytes,
+        )
+    except ResultNotCommitted:
+        pass
+    with suppress(ResultFinalizeUnknown, ResultFinalizeRejected):
+        finalize_unconfirmed_result_from_token(
+            factory,
+            context,
+            ref,
+            token,
+            observation_nonce=observation_nonce,
+            control=control,
+            max_body_bytes=max_body_bytes,
+        )
+    return observe_committed_result_from_token(
+        factory,
+        context,
+        ref,
+        token,
+        observation_nonce=observation_nonce,
+        receipt_nonce=receipt_nonce,
+        control=control,
+        max_body_bytes=max_body_bytes,
+    )

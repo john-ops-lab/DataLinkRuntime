@@ -21,12 +21,17 @@
 Worker SHALL 沿用原协议和认证，通过同一入口办理注册、心跳、Claim、续租、纯 JSON 结果及清理。接收 Control MUST 对 Worker、实例、generation、Attempt 及证明执行原有校验，业务请求无需客户端选择 Control。
 
 #### Scenario: Claim prepare 与 finalize 落在不同实例
-- **WHEN** A 生成带静态位置标志的 43 字符 opaque proposal，B 收到 Worker 原样回传的 finalize
-- **THEN** B 仅向预配置且通过 TLS 验证的同部署 HTTPS 对端转交一次；A 校验完整随机 proposal、身份及原截止时间。路由标志不授权，转交不接受客户端目的地、重定向或非幂等自动重发。
+- **WHEN** A 生成 43 字符 opaque proposal，在回复 Worker 前已持久化加密 operation，随后 B 收到 Worker 原样回传的 prepare 或 finalize
+- **THEN** B 按 proposal digest 和消息身份读取共享 operation；请求摘要一致且 prepared proposal 尚未过期时重放原 prepare 响应。已过期且未提交的 operation 在行锁内换成新 proposal 和精确响应，旧 token 随后不得提交；若旧 finalize 已先取得锁并提交，则仍只恢复原 Attempt。finalize 在 operation 行锁及原业务锁序内区分 prepared 与 committed，Attempt 和 operation 在同一事务提交，已提交操作只读回原 revision-1 candidate 并重新校验当前权限后签发 proof。首次持久化 Confirm 截止前，MUST 在同一事务复核本次 Worker proof、Control fence、部署权威、本地截止和数据库剩余时间；拒绝或过期不得留下截止。Worker 首次 finalize 以 `X-DLR-Claim-Confirm-Until-Ns` 固定原请求截止，重试和跨节点接管沿用同一值，截止提交是接受点，提交后不得因权威变化改判请求拒绝。任意节点不得重复创建 Attempt、用内存 entry 充当恢复依据或绕过原截止、取消和 fencing。
+- 本地 child 与对端转发只可作为物理执行和资源优化，不是恢复权威。同节点重复 prepare 在消息已有 operation、旧响应已流完且没有 streaming/finalize 在途时，可先回收旧物理 child 并直接重放共享响应，不得再次执行业务 prepare；其他在途状态继续拒绝回收。子进程回收不得删除未结 operation；敏感 proposal、响应及 Claim/Cleanup token 仅以密文保存，旧 proof 不得绕过当前校验直接返回。并发 finalize 由数据库唯一约束串行裁决，原节点不可用不再使同一 Claim 无法恢复。
+
+#### Scenario: 单节点在交接结果通道后丢失 Claim 成功响应
+- **WHEN** 完成提交的同一 Worker 在原确认期限内使用同一 proposal 重试，原进程仍保留空闲的文件及结果通道
+- **THEN** Control MUST 先核对原 proposal、实例、凭据和当前 proof，拒绝回收在途的输入和结果通道。只有确认旧进程已回收，才能在原截止内重新从共享 operation 验证当前权限、读回原 Attempt，并为该 Attempt 恢复文件和结果通道。不得重新分配 Attempt 或延长文件准备时间。
 
 #### Scenario: Claim A、结果 stage B 与 finalize A 分阶段回收
 - **WHEN** 双节点纯 JSON 请求依次在 A 完成 Claim、在 B 持久暂存结果，再由 A 接收 finalize
-- **THEN** 双节点纯 JSON 模式中，Claim 已知持久提交后，原节点须在本阶段原有本地截止前确认自己的 child 实际退出并回收，再返回 Attempt proof。结果 stage 已持久化后也须在原截止内回收该阶段 child，再返回已签名 intent proof。任一节点在空闲且有额度的槽中为 finalize 启动新的有界 child，核对原 nonce、签名、正文 MAC、Worker/实例/generation、Attempt、持久 intent 和原证明有效期；新 child 不延长证明有效期。无效或迟到的 finalize 不关闭其他进程；回收未知保留占用与持久责任，不返回声称本阶段已完成的证明。默认单 Control 保留原通道及文件支持。
+- **THEN** 双节点纯 JSON 模式中，Claim 已知持久提交后，原节点须在本阶段原有本地截止前确认自己的 child 实际退出并回收，再返回 Attempt proof。结果 stage 已持久化后也须在原截止内回收该阶段 child，再返回已签名 intent proof。任一节点在空闲且有额度的槽中为 finalize 启动新的有界 child，核对原 nonce、签名、正文 MAC、Worker/实例/generation、Attempt、持久 intent 和原证明有效期；新 child 不延长证明有效期。result 预热仅按需启动，空闲满五秒即回收，HA 启动不得无条件常驻。无效或迟到的 finalize 不关闭其他进程；回收未知保留占用与持久责任，不返回声称本阶段已完成的证明。默认单 Control 保留原通道及文件支持。
 
 ### Requirement: LB、管理入口和能力健康分别定界
 LB SHALL 使用 `/api/health/ready` 判定节点能否承担数据库及身份相关请求，`/api/health/live` 单独报告进程活性。`/api/health` 保留聚合诊断并分别显示本节点、集群登记及功能状态。账户、管理 token、CSRF、来源与 Worker 的入口授权 MUST 沿用原规则；外部传入的私有路由或身份字段不得被当成可信上游。
@@ -99,3 +104,26 @@ Kafka、Kubernetes、RabbitMQ、RocketMQ SHALL 以数据库owner/generation/到�
 #### Scenario: K8s 初始同步中断
 - **WHEN** LIST/WATCH或同步完成链尚未完整时owner切换
 - **THEN** 保留partial/失败及既有完成事实，按原合同重新同步，不向目标提供虚假的完整快照或清理资格
+
+### Requirement: Worker 消息重投按当前授权、责任及原截止恢复
+Control SHALL 在任何节点重放前重新认证运行凭据、实例 proof、generation 和业务凭据许可。父进程只读有界路由元数据，准入后才由受限 child 解密。先读已有 operation，再决定是否执行业务 prepare。
+
+#### Scenario: 同一消息再次投递
+- **WHEN** 先前暂缓、暂停消费、已提交 Attempt 或已结清的消息再次投递
+- **THEN** 暂缓与暂停按当前条件重判；未结 Attempt 只恢复原责任；已结清按当前责任返回 ACK_NOOP。授权失效拒绝返回正文、token 或 proof。
+
+#### Scenario: Claim 续租后仅剩部分请求时间
+- **WHEN** Worker 持有效实例证明，在领取前两次刷新后仍不足完整的 20 秒窗口
+- **THEN** Worker MUST 在锁内按实际时钟重算余量。扣除 15 秒后续预算后仍有正余量时，暂定请求最多使用该余量与原 5 秒请求上限中的较小值。接收预留、子进程启动、传输和校验消耗同一窗口。超时不得根据迟到的提案写入领取意图或提交 Attempt。刷新总次数不得超过三次，原签名时钟余量和证明截止保持不变。
+
+#### Scenario: 首次放行 JSON 输入的 Python 或 JavaScript 业务时前驱证明剩余时间较短
+- **WHEN** Worker 已确认 Attempt 启动，准备首次放行输入类型为 `input_source_type=json` 的 Python 或 JavaScript 业务。该任务不涉及文件、内置 wheel、业务凭据或依赖检查。当前实例和 Attempt 的签名证明均有效，且 Attempt 的保守剩余时间已进入结果交接的提前续租窗口
+- **THEN** Worker 可在放行前沿原续租接口为同一 Attempt 取得最多两个直接后继证明。辅助进程准备前与首次放行前 MUST 共用这两次提前续租机会，两个检查点分别核对当前权威。每次 MUST 在当次前驱与实例的保守有效期限内验证后继，保留 5 秒安全余量。达到交接余量即可结束预热；合法短租约即使未达到该余量，仍可凭当前有效证明通过原放行检查。物理执行始终受当前两项证明及预热前确定的执行截止约束。失权、证明未知或收到强停时 MUST 拒绝放行业务，按原流程保留责任。
+
+#### Scenario: 接管或提交后响应丢失
+- **WHEN** 同一 Claim 或结果在分阶段处理时换节点或出现传输错误
+- **THEN** 接管 child 在准入后完成有界完整性交接；在有效事务内复核 fence，独立观察原提交。持久保存各操作的原截止；所有恢复受其约束。已 stage 的结果沿原 intent 与租约 revision 重试 finalize，合法短租约仍可完成。单项操作超时仅结束该操作；时钟观测违反签名安全余量时旧会话失效并保留未结责任。
+
+#### Scenario: 升级与责任记录退役
+- **WHEN** 已有 0096 部署升级或既有清理流程回收关联数据
+- **THEN** 沿历史转换链追加 0096 → 0097，保留历史回执并验证受限运行角色权限。仅在业务终态、物理清理已确认且满足保留策略时，在既有清理事务内先退役关联 operation；任何未结责任继续受保护。

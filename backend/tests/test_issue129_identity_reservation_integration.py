@@ -39,6 +39,7 @@ from dlr.control import db
 from dlr.control.app import create_app
 from dlr.control.control_identity_init_v4 import initialize
 from dlr.control.models import (
+    ClaimOperationV4,
     EventSubscription,
     Execution,
     ExecutionAttempt,
@@ -641,6 +642,31 @@ def _assert_cleanup_protocol(
             assert settled == first_settlement
 
 
+def _record_claim_history(session, attempt_id, retain_until):
+    # These legacy cutover scenarios create the Attempt through the service
+    # directly. Attach the same FK-bound record that the Claim child persists.
+    attempt = session.get(ExecutionAttempt, attempt_id)
+    execution = session.get(Execution, attempt.execution_id)
+    session.add(
+        ClaimOperationV4(
+            worker_id=attempt.worker_id,
+            worker_instance_id=attempt.worker_instance_id,
+            worker_instance_generation=attempt.worker_instance_generation,
+            message_id=uuid4(),
+            execution_id=execution.id,
+            dispatch_generation=execution.dispatch_generation,
+            proposal_digest="d" * 64,
+            request_digest="e" * 64,
+            response_ciphertext="retention-fixture",
+            wire_size=1,
+            prepare_until=retain_until - timedelta(days=7),
+            retain_until=retain_until,
+            state="committed",
+            attempt_id=attempt.id,
+        )
+    )
+
+
 def _assert_live_history_retention(
     client, factory, worker_id, lease, claimed, previous_proof, *, cap, monkeypatch
 ):
@@ -651,6 +677,8 @@ def _assert_live_history_retention(
     task = claimed.payload
     assert task is not None
     now = datetime.now(UTC)
+    with factory.begin() as session:
+        _record_claim_history(session, task.attempt_id, now - timedelta(seconds=1))
     if cap:
         monkeypatch.setattr(settings, "execution_retention_task_max_per_adapter", 1)
         with factory.begin() as session:
@@ -680,6 +708,14 @@ def _assert_live_history_retention(
         original = session.get(ExecutionAttempt, task.attempt_id)
         assert original.cleanup_settled_at is not None and original.journal_retired_at is None
         assert cleanup_execution_retention(session, now=now).deleted == 0
+        assert (
+            session.scalar(
+                select(ClaimOperationV4.attempt_id).where(
+                    ClaimOperationV4.execution_id == task.execution_id
+                )
+            )
+            == task.attempt_id
+        )
     assert client.post(route + "/observe", json={}).status_code == 401
     old = {**headers, "X-DLR-Worker-Lease-Proof": previous_proof}
     assert client.post(route + "/observe", headers=old, json={}).status_code == 503
@@ -713,6 +749,14 @@ def _assert_live_history_retention(
     with factory() as session:
         assert session.get(Execution, task.execution_id) is None
         assert session.get(ExecutionAttempt, task.attempt_id) is None
+        assert (
+            session.scalar(
+                select(ClaimOperationV4.execution_id).where(
+                    ClaimOperationV4.execution_id == task.execution_id
+                )
+            )
+            is None
+        )
         assert session.get(WorkerCleanupIntentV4, task.attempt_id) is None
         assert session.get(Adapter, task.adapter_id).archived_at is None
         scope = session.get(WorkerAdapterStorageOwnerV4, (task.adapter_id, worker_id))
@@ -1021,6 +1065,40 @@ def _assert_two_fixed_worker_scopes(client, factory, process, lease, trust_file,
     return current["maintenance_version"] + 2
 
 
+def _grant_runtime_tables(conn, runtime_role):
+    """Configure the isolated runtime role used by native database tests."""
+    conn.execute(text(f'GRANT USAGE ON SCHEMA public TO "{runtime_role}"'))
+    conn.execute(
+        text(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public "
+            f'TO "{runtime_role}"'
+        )
+    )
+    for table in (
+        "worker_lease_candidates_v4",
+        "attempt_lease_candidates_v4",
+        "attempt_result_intents_v4",
+        "worker_cleanup_intents_v4",
+        "worker_maintenance_operations",
+    ):
+        conn.execute(text(f'REVOKE DELETE ON "{table}" FROM "{runtime_role}"'))
+    conn.execute(text(f'REVOKE INSERT, UPDATE, DELETE ON alembic_version FROM "{runtime_role}"'))
+    conn.execute(
+        text(
+            "REVOKE ALL ON worker_placement_cutover, worker_capacity_verifiers, "
+            f'execution_placement_actions FROM "{runtime_role}"'
+        )
+    )
+    conn.execute(
+        text(
+            "GRANT SELECT ON worker_placement_cutover, worker_capacity_verifiers "
+            f'TO "{runtime_role}"'
+        )
+    )
+    conn.execute(text(f'GRANT SELECT, INSERT ON execution_placement_actions TO "{runtime_role}"'))
+    conn.execute(text(f'GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO "{runtime_role}"'))
+
+
 @pytest.fixture
 def restricted_control_database(request, controlled_recovery, monkeypatch):
     if controlled_recovery != "legacy_adoption":
@@ -1192,40 +1270,7 @@ def test_enrollment_requires_isolated_database_role_and_exchanges_once(
             conn.execute(text(f'REVOKE TEMPORARY ON DATABASE "{database}" FROM PUBLIC'))
             conn.execute(text(f'GRANT CONNECT ON DATABASE "{database}" TO "{runtime_role}"'))
             conn.execute(text(f'GRANT CONNECT ON DATABASE "{database}" TO "{old_role}"'))
-            conn.execute(text(f'GRANT USAGE ON SCHEMA public TO "{runtime_role}"'))
-            conn.execute(
-                text(
-                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public "
-                    f'TO "{runtime_role}"'
-                )
-            )
-            for table in (
-                "worker_lease_candidates_v4",
-                "attempt_lease_candidates_v4",
-                "attempt_result_intents_v4",
-                "worker_cleanup_intents_v4",
-                "worker_maintenance_operations",
-            ):
-                conn.execute(text(f'REVOKE DELETE ON "{table}" FROM "{runtime_role}"'))
-            conn.execute(
-                text(f'REVOKE INSERT, UPDATE, DELETE ON alembic_version FROM "{runtime_role}"')
-            )
-            conn.execute(
-                text(
-                    "REVOKE ALL ON worker_placement_cutover, worker_capacity_verifiers, "
-                    f'execution_placement_actions FROM "{runtime_role}"'
-                )
-            )
-            conn.execute(
-                text(
-                    "GRANT SELECT ON worker_placement_cutover, worker_capacity_verifiers "
-                    f'TO "{runtime_role}"'
-                )
-            )
-            conn.execute(
-                text(f'GRANT SELECT, INSERT ON execution_placement_actions TO "{runtime_role}"')
-            )
-            conn.execute(text(f'GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO "{runtime_role}"'))
+            _grant_runtime_tables(conn, runtime_role)
         roles_created = True
         test_engine.dispose()  # The admin pool must not retain old database sessions.
         runtime_engine = create_engine(
@@ -1484,7 +1529,14 @@ def test_enrollment_requires_isolated_database_role_and_exchanges_once(
         renewed = verify_worker_proof_signature(renewed_proof, public_key_bytes(signing_key))
         assert renewed is not None and renewed.revision == 2
         assert renewed.guard_us == claims.nominal_us
-        assert client.post(heartbeat_endpoint, headers=heartbeat_headers).status_code == 409
+        replay = client.post(heartbeat_endpoint, headers=heartbeat_headers)
+        assert replay.status_code == 200
+        replayed = verify_worker_proof_signature(
+            replay.json()["instance_proof"], public_key_bytes(signing_key)
+        )
+        assert replayed is not None
+        assert replayed.revision == renewed.revision
+        assert replayed.candidate_id == renewed.candidate_id
         current_headers = {
             **heartbeat_headers,
             "X-DLR-Worker-Lease-Proof": renewed_proof,
@@ -2046,6 +2098,8 @@ def test_enrollment_requires_isolated_database_role_and_exchanges_once(
                     changed.decision == "PAUSE_CONSUMER"
                     and changed.reason == "claim_snapshot_changed"
                 )
+                assert changed._diagnostic_detail == "claim_wire_digest_mismatch"
+                assert "claim_wire_digest_mismatch" not in changed.model_dump_json()
             with runtime_sessions() as session:
                 assert session.get(Execution, execution_id).attempt_count == 0
             assert set_bindings(client, adapter["id"], []).status_code == 200
@@ -2423,6 +2477,9 @@ def test_enrollment_requires_isolated_database_role_and_exchanges_once(
                 owner.add(subscription)
                 owner.flush()
                 subscription_id = subscription.id
+                _record_claim_history(
+                    owner, claimed.payload.attempt_id, datetime.now(UTC) + timedelta(days=7)
+                )
             test_engine.dispose()
             cleanup_headers = {**current_headers, "X-DLR-Worker-Lease-Proof": lease._proof}
             ready = client.post(
@@ -2465,6 +2522,14 @@ def test_enrollment_requires_isolated_database_role_and_exchanges_once(
             for _ in range(2):
                 saved = client.post(cleanup_url + "/complete", headers=cleanup_headers, json=ticket)
                 assert saved.status_code == 200 and saved.json() == {"completed": ticket}
+            with runtime_sessions() as readback:
+                assert finalize_one_v4_adapter_deletion(readback) is None
+                assert readback.get(Execution, execution_id) is not None
+            with session_factory.begin() as owner:
+                record = owner.scalar(
+                    select(ClaimOperationV4).where(ClaimOperationV4.execution_id == execution_id)
+                )
+                record.retain_until = datetime.now(UTC) - timedelta(seconds=1)
             with runtime_sessions() as readback:
                 assert finalize_one_v4_adapter_deletion(readback) == claimed.payload.adapter_id
             with runtime_sessions() as readback:

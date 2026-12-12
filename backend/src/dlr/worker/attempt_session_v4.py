@@ -7,19 +7,22 @@ supervise physical work, retain its journal and settle the result and cleanup.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import threading
 import urllib.request
 from collections.abc import Callable
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from dlr.common.attempt_lease_proof_wire_v4 import (
     UntrustedAttemptProof,
     verify_attempt_proof_signature,
 )
 from dlr.worker.lease_session_v4 import WorkerLeaseError, WorkerLeaseSession, _proof_deadline
+
+logger = logging.getLogger("dlr.worker.v4.attempt")
 
 
 class AttemptLeaseError(Exception):
@@ -89,7 +92,8 @@ class AttemptLeaseSession:
         self._claim_token = ""
         self._deadline = 0.0
         self._start_confirmed = False
-        self._force_stopping = False
+        self._force_stop_operation: UUID | None = None
+        self._input_deadline: float | None = None
 
     def _bind_locked(
         self,
@@ -156,6 +160,9 @@ class AttemptLeaseSession:
         attempt_id: int,
         fencing_token: int,
         claim_token: str,
+        managed_files: bool = False,
+        claim_deadline: float | None = None,
+        stop: threading.Event | None = None,
     ) -> AttemptLeaseSession:
         """Finalize one prepared Claim; unknown responses retain its local intent."""
         if (
@@ -173,41 +180,114 @@ class AttemptLeaseSession:
             raise AttemptLeaseError("Attempt authority unavailable")
         result = cls.__new__(cls)
         result._initialize(parent)
-        try:
-            with parent._lock:
-                deadline = parent._active_deadline()
-                started = parent._require_before(deadline)
-                instance, proof = parent._claims, parent._proof
-                if instance is None or proof is None:
-                    raise AttemptLeaseError("Attempt authority unavailable")
-                request = urllib.request.Request(
-                    f"{parent._base_url}/api/workers/{parent._worker_id}/v4/claim/finalize",
-                    data=b"",
-                    method="POST",
-                    headers={
-                        "Authorization": f"Bearer {parent._credential}",
-                        "X-DLR-Worker-Instance": str(parent._instance_id),
-                        "X-DLR-Worker-Generation": str(instance.generation),
-                        "X-DLR-Worker-Lease-Proof": proof,
-                        "X-DLR-Claim-Proposal": proposal,
-                    },
-                )
-                raw = parent._post(
-                    request, timeout=parent._timeout, deadline=deadline, expected=200
-                )
-                finished = parent._require_before(deadline)
-                token = parent._body(raw, {"attempt_proof"})["attempt_proof"]
-                if type(token) is not str:
-                    raise AttemptLeaseError("Attempt authority unavailable")
-                result._bind_locked(
-                    attempt_id, fencing_token, claim_token, token, started, finished
-                )
-                return result
-        except BaseException as error:
-            result._die()
-            if not isinstance(error, Exception):
-                raise
-            raise AttemptLeaseError("Attempt authority unavailable") from None
+        cancel = stop if stop is not None else result._lost
+        deadline = claim_deadline
+        confirmation_cutoff: float | None = None
+        confirm_until_ns: int | None = None
+        try_no = 0
+        while True:
+            try:
+                with parent._lock:
+                    if cancel.is_set():
+                        raise AttemptLeaseError("Attempt authority unavailable")
+                    current_deadline = parent._active_deadline()
+                    deadline = (
+                        current_deadline if deadline is None else min(deadline, current_deadline)
+                    )
+                    started = parent._require_before(deadline)
+                    if confirmation_cutoff is None:
+                        confirmation_cutoff = math.nextafter(started + 5.0, -math.inf)
+                        # The signed DB sample precedes receipt. Count only elapsed
+                        # monotonic time since receipt, never a Worker's wall clock.
+                        observation = parent._observation
+                        if observation is None or not observation[2] <= started:
+                            raise AttemptLeaseError("Attempt authority unavailable")
+                        observed_us, _, received = observation
+                        confirm_until_ns = (
+                            observed_us * 1_000 + int((started - received) * 1e9) + 5_000_000_000
+                        )
+                    deadline = min(deadline, confirmation_cutoff)
+                    if managed_files and result._input_deadline is None:
+                        # The five seconds start with the first actual finalize exchange.
+                        result._input_deadline = math.nextafter(started + 5.0, -math.inf)
+                        deadline = min(deadline, result._input_deadline)
+                    instance, proof = parent._claims, parent._proof
+                    if instance is None or proof is None:
+                        raise AttemptLeaseError("Attempt authority unavailable")
+                    try_no += 1
+                    request_id = uuid4().hex
+                    request = urllib.request.Request(
+                        f"{parent._base_url}/api/workers/{parent._worker_id}/v4/claim/finalize",
+                        data=b"",
+                        method="POST",
+                        headers={
+                            "Authorization": f"Bearer {parent._credential}",
+                            "X-DLR-Worker-Instance": str(parent._instance_id),
+                            "X-DLR-Worker-Generation": str(instance.generation),
+                            "X-DLR-Worker-Lease-Proof": proof,
+                            "X-DLR-Claim-Proposal": proposal,
+                            "X-DLR-Claim-Request-Id": request_id,
+                            "X-DLR-Claim-Confirm-Until-Ns": str(confirm_until_ns),
+                        },
+                    )
+                    try:
+                        raw = parent._post(
+                            request,
+                            timeout=parent._timeout,
+                            deadline=deadline,
+                            expected=200,
+                            _cancellation_events=(cancel,),
+                        )
+                    except WorkerLeaseError as error:
+                        logger.warning(
+                            "fixed Worker Claim finalize: worker_id=%s attempt_id=%s try=%d "
+                            "request_id=%s status=%s unknown=%s",
+                            parent._worker_id,
+                            attempt_id,
+                            try_no,
+                            request_id,
+                            error.status,
+                            error.unknown,
+                        )
+                        raise
+                    finished = parent._require_before(deadline)
+                    if cancel.is_set():
+                        raise AttemptLeaseError("Attempt authority unavailable")
+                    token = parent._body(raw, {"attempt_proof"})["attempt_proof"]
+                    if type(token) is not str:
+                        raise AttemptLeaseError("Attempt authority unavailable")
+                    result._bind_locked(
+                        attempt_id, fencing_token, claim_token, token, started, finished
+                    )
+                    logger.log(
+                        logging.WARNING if try_no > 1 else logging.INFO,
+                        "fixed Worker Claim finalize: worker_id=%s attempt_id=%s try=%d "
+                        "request_id=%s status=200",
+                        parent._worker_id,
+                        attempt_id,
+                        try_no,
+                        request_id,
+                    )
+                    return result
+            except WorkerLeaseError as error:
+                if (
+                    not error.transient
+                    or deadline is None
+                    or result._lost.is_set()
+                    or parent._lost.is_set()
+                ):
+                    result._die()
+                    raise AttemptLeaseError("Attempt authority unavailable") from None
+                with parent._lock:
+                    remaining = deadline - parent._now()
+                if remaining <= 0 or cancel.wait(min(1.5, remaining)):
+                    result._die()
+                    raise AttemptLeaseError("Attempt authority unavailable") from None
+            except BaseException as error:
+                result._die()
+                if not isinstance(error, Exception):
+                    raise
+                raise AttemptLeaseError("Attempt authority unavailable") from None
 
     def _die(self) -> None:
         if os.getpid() == self._pid:
@@ -231,10 +311,12 @@ class AttemptLeaseSession:
         return self._claims, self._proof, deadline
 
     def _request_locked(
-        self, operation: str, *, stdout_chunk: str | None = None
+        self, operation: str, *, stdout_chunk: str | None = None, cutoff: float | None = None
     ) -> tuple[bytes, float, float]:
         parent = self._parent
         old, proof, deadline = self._live_locked()
+        if cutoff is not None:
+            deadline = min(deadline, cutoff)
         instance = parent._claims
         instance_proof = parent._proof
         if instance is None or instance_proof is None:
@@ -342,18 +424,29 @@ class AttemptLeaseSession:
                 raise AttemptLeaseError("Attempt authority unavailable") from None
 
     def renew(self) -> None:
-        """Accept only a timely, signed successor for the same Attempt."""
+        """Retry transient failures within the current Attempt's original deadline."""
         if os.getpid() != self._pid or not self._parent._same_process():
             self._die()
             raise AttemptLeaseError("Attempt authority unavailable")
-        with self._lock:
-            try:
-                with self._parent._lock:
-                    parent = self._parent
-                    old, old_proof, deadline = self._live_locked()
+        deadline: float | None = None
+        original_proof: str | None = None
+        parent = self._parent
+        while True:
+            with self._lock, parent._lock:
+                try:
+                    old, old_proof, active_deadline = self._live_locked()
+                    if self._force_stop_operation is not None:
+                        raise AttemptForceStopRequested(self._force_stop_operation)
+                    if original_proof is not None and old_proof != original_proof:
+                        return
+                    original_proof = old_proof
+                    deadline = (
+                        active_deadline if deadline is None else min(deadline, active_deadline)
+                    )
+                    parent._require_before(deadline)
                     instance = parent._claims
                     assert instance is not None
-                    raw, started, finished = self._request_locked("renew")
+                    raw, started, finished = self._request_locked("renew", cutoff=deadline)
                     if b'"stop_requested"' in raw:
                         action = parent._body(raw, {"stop_requested", "operation_id"})
                         raw_id = action["operation_id"]
@@ -362,7 +455,7 @@ class AttemptLeaseSession:
                         operation_id = UUID(raw_id)
                         if not operation_id.int or str(operation_id) != raw_id:
                             raise ValueError("stop intent invalid")
-                        self._force_stopping = True
+                        self._force_stop_operation = operation_id
                         raise AttemptForceStopRequested(operation_id)
                     token = parent._body(raw, {"attempt_proof"})["attempt_proof"]
                     claims = verify_attempt_proof_signature(token, parent._verification_key)
@@ -394,15 +487,31 @@ class AttemptLeaseSession:
                     parent._require_before(min(deadline, new_deadline, parent._active_deadline()))
                     parent._observation = (claims.observed_us, started, finished)
                     self._claims, self._proof, self._deadline = claims, token, new_deadline
-            except BaseException as error:
-                if isinstance(error, AttemptForceStopRequested):
-                    # Existing authority may only settle the stopped Attempt.
-                    # Control rejects further work and issues no successor.
+                    return
+                except AttemptForceStopRequested:
                     raise
-                self._die()
-                if not isinstance(error, Exception):
-                    raise
-                raise AttemptLeaseError("Attempt authority unavailable") from None
+                except WorkerLeaseError as error:
+                    logger.warning(
+                        "fixed Worker Attempt renewal unavailable: status=%s unknown=%s "
+                        "attempt_lost=%s instance_lost=%s",
+                        error.status,
+                        error.unknown,
+                        self._lost.is_set(),
+                        parent._lost.is_set(),
+                    )
+                    if not error.transient or deadline is None or parent._lost.is_set():
+                        self._die()
+                        raise AttemptLeaseError("Attempt authority unavailable") from None
+                    remaining = deadline - parent._now()
+                    if remaining <= 0:
+                        self._die()
+                        raise AttemptLeaseError("Attempt authority unavailable") from None
+                except BaseException as error:
+                    self._die()
+                    if not isinstance(error, Exception):
+                        raise
+                    raise AttemptLeaseError("Attempt authority unavailable") from None
+            self._lost.wait(min(1.5, remaining))
 
     def is_usable(self) -> bool:
         """Check both local deadlines; this does not itself stop physical work."""
@@ -425,6 +534,18 @@ class AttemptLeaseSession:
             _, _, deadline = self._live_locked()
             return deadline
 
+    def can_advance_launch_guard(self, target_seconds: float, execution_deadline: float) -> bool:
+        """Schedule a coupled renewal when the local launch deadline is short."""
+        parent = self._parent
+        with self._lock, parent._lock:
+            _, _, deadline = self._live_locked()
+            now = parent._require_before(deadline)
+            return (
+                self._start_confirmed
+                and deadline - now < target_seconds
+                and deadline < execution_deadline
+            )
+
     def send_with_authority(
         self, send: Callable[[], None], *, deadline: float | None = None
     ) -> bool:
@@ -433,7 +554,7 @@ class AttemptLeaseSession:
             return False
         try:
             with self._lock, self._parent._lock:
-                if not self._start_confirmed or self._force_stopping:
+                if not self._start_confirmed or self._force_stop_operation is not None:
                     return False
                 _, _, current_deadline = self._live_locked()
                 if deadline is not None and (
@@ -442,7 +563,10 @@ class AttemptLeaseSession:
                     or deadline > current_deadline
                 ):
                     return False
-                send()
+                try:
+                    send()
+                except (OSError, ValueError):
+                    return False
                 self._live_locked()
                 return True
         except (AttemptLeaseError, WorkerLeaseError, OSError, ValueError):

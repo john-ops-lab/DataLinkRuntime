@@ -205,14 +205,14 @@ def charge(profile: ResourceProfile) -> Resources:
     )
 
 
-def eligible_environment(
+def inspect_environment(
     session: Session,
     worker: Worker,
     capacity: WorkerCapacities | None,
     profile: ResourceProfile,
     *,
     now: datetime,
-) -> EnvironmentRule | None:
+) -> tuple[EnvironmentRule | None, worker_lease_candidates_v4.LeaseObservation]:
     if (
         capacity is None
         or worker.protocol_version != 4
@@ -231,14 +231,28 @@ def eligible_environment(
         or capacity.quarantine_until is not None
         or profile.nofile > capacity.nofile
         or (capacity.task_cpu_cores is not None and profile.cpu_cores > capacity.task_cpu_cores)
-        or not worker_lease_candidates_v4.has_current_committed_lease(session, worker, now=now)
         or worker_availability.has_unreconciled_v4_attempt(session, worker, now=now)
     ):
-        return None
+        return None, "invalid"
     try:
-        return EnvironmentRule.model_validate(capacity.verified_environment)
+        environment = EnvironmentRule.model_validate(capacity.verified_environment)
     except ValidationError:
-        return None
+        return None, "invalid"
+    return environment, worker_lease_candidates_v4.current_lease_observation(
+        session, worker, now=now
+    )
+
+
+def eligible_environment(
+    session: Session,
+    worker: Worker,
+    capacity: WorkerCapacities | None,
+    profile: ResourceProfile,
+    *,
+    now: datetime,
+) -> EnvironmentRule | None:
+    environment, observation = inspect_environment(session, worker, capacity, profile, now=now)
+    return environment if observation == "confirmed" else None
 
 
 def occupied_resources(session: Session, worker_id: int) -> tuple[int, ...] | None:

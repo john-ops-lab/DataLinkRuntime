@@ -9,16 +9,21 @@ row pending for a later duplicate publish.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import re
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from typing import Any, Literal, cast
+from weakref import WeakKeyDictionary, WeakSet
 
 import pika
 from sqlalchemy import and_, func, or_, select
@@ -48,6 +53,13 @@ from dlr.control.services.dispatch import (
 )
 
 logger = logging.getLogger("dlr.control.outbox")
+_publish_logger = logger.getChild("publish")
+_relay_connections = count(1)
+_receive_lifetimes: WeakKeyDictionary[pika.connection.Connection, dict[str, object]] = (
+    WeakKeyDictionary()
+)
+_observed_callbacks: WeakSet[Any] = WeakSet()
+_receive_lock = threading.Lock()
 
 
 class OutboxPublishError(RuntimeError):
@@ -798,6 +810,146 @@ def require_outbox_capacity(
         )
 
 
+def _receive_counters(impl: pika.connection.Connection) -> dict[str, int] | None:
+    """Pika advances these for complete parsed input, including non-Confirm methods."""
+    octets, frames = impl.bytes_received, impl.frames_received
+    if type(octets) is int and type(frames) is int and min(octets, frames) >= 0:
+        return {"bytes_received": octets, "frames_received": frames}
+    return None
+
+
+def _observe_connection_termination(
+    native: pika.connection.Connection, _reason: BaseException
+) -> None:
+    # Pika synchronously invokes this callback on the owning thread before resetting its counters.
+    with suppress(Exception):
+        observed_ns = time.monotonic_ns()
+        with _receive_lock:
+            scope = _receive_lifetimes.get(native)
+        if scope is None:
+            return
+        counters = None
+        with suppress(Exception):
+            counters = _receive_counters(native)
+        with _receive_lock:
+            if _receive_lifetimes.get(native) is not scope:
+                return
+            del _receive_lifetimes[native]
+        if counters is not None:
+            _publish_logger.info(
+                "outbox_receive %s",
+                json.dumps(
+                    {
+                        **scope,
+                        **counters,
+                        "event": "connection_terminated",
+                        "monotonic_ns": observed_ns,
+                    }
+                ),
+            )
+
+
+def _observe_publish_entry(connection: pika.BlockingConnection, fields: dict[str, object]) -> None:
+    # The BlockingConnection and its callbacks belong to one Relay thread. Other physical
+    # connections can log concurrently. Never call a factory-provided method under our lock.
+    with suppress(Exception):
+        impl = connection._impl
+        if not isinstance(impl, pika.connection.Connection) or not impl.is_open:
+            return
+        with _receive_lock:
+            registered = impl.callbacks in _observed_callbacks
+        if not registered:
+            impl.add_on_close_callback(_observe_connection_termination)
+            with _receive_lock:
+                _observed_callbacks.add(impl.callbacks)
+        if not impl.is_open or (counters := _receive_counters(impl)) is None:
+            return
+        observed_ns = time.monotonic_ns()
+        with _receive_lock:
+            scope = _receive_lifetimes.get(impl)
+            if scope is None:
+                scope = {
+                    k: fields[k]
+                    for k in (
+                        "slot",
+                        "relay_connection",
+                        "connection_name",
+                        "configured_connection_name_sha256",
+                    )
+                    if k in fields
+                }
+                scope["receive_lifetime"] = uuid.uuid4().hex
+                _receive_lifetimes[impl] = scope
+        _publish_logger.info(
+            "outbox_receive %s",
+            json.dumps(
+                {
+                    **fields,
+                    **counters,
+                    "event": "publish_entry",
+                    "monotonic_ns": observed_ns,
+                    "receive_lifetime": scope["receive_lifetime"],
+                }
+            ),
+        )
+
+
+@contextmanager
+def _observe_publish(
+    connection: pika.BlockingConnection, fields: dict[str, object]
+) -> Iterator[None]:
+    """Record only what the caller of Pika's synchronous confirm API actually saw."""
+
+    def record(event: str) -> None:
+        # A failing diagnostic handler must not change the result of a publication.
+        with suppress(Exception):
+            _publish_logger.info("outbox_publish %s", json.dumps({**fields, "event": event}))
+
+    record("basic_publish_entered")
+    _observe_publish_entry(connection, fields)
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, pika.exceptions.UnroutableError):
+            record("mandatory_return")
+        elif isinstance(exc, pika.exceptions.NackError):
+            record("broker_nack")
+        else:
+            record("no_confirm_return")
+        raise
+    else:
+        record("confirm_returned")
+
+
+def _connect_relay() -> pika.BlockingConnection:
+    if settings.control_ha_slot is None:
+        return rabbitmq.connect()
+    params = rabbitmq.connection_parameters()
+    properties = params.client_properties or {}
+    if "connection_name" not in properties:
+        params.client_properties = {
+            **properties,
+            "connection_name": f"dlr-ha-relay-{uuid.uuid4().hex}",
+        }
+    return pika.BlockingConnection(params)
+
+
+def _connection_name_fields(connection: pika.BlockingConnection) -> dict[str, object]:
+    # The blocking adapter keeps the negotiated connection's parameters on its impl.
+    # External factories may not expose them. Only our generated name format is public.
+    with suppress(Exception):
+        properties = connection._impl.params.client_properties
+        if isinstance(properties, dict):
+            name = properties.get("connection_name")
+            if isinstance(name, str):
+                if re.fullmatch(r"dlr-ha-relay-[0-9a-f]{32}", name):
+                    return {"connection_name": name}
+                return {
+                    "configured_connection_name_sha256": hashlib.sha256(name.encode()).hexdigest()
+                }
+    return {}
+
+
 def _publish_row(
     connection: pika.BlockingConnection,
     row: LeasedOutbox | ExecutionOutbox,
@@ -826,6 +978,7 @@ def _publish_row(
             channel.confirm_delivery()
             if publisher is not None:
                 publisher.channel = channel
+                publisher.channel_publish_calls = 0
         headers = None
         if settings.control_ha_slot is not None:
             publish_attempt = (
@@ -838,15 +991,40 @@ def _publish_row(
             content_type="application/json",
             headers=headers,
         )
-        channel.basic_publish(
-            exchange=DISPATCH_EXCHANGE,
-            routing_key=row.routing_key,
-            body=serialize_dispatch_message(
-                message if message is not None else deserialize_outbox_payload(row.payload_json)
-            ),
-            properties=properties,
-            mandatory=True,
-        )
+        dispatch = message if message is not None else deserialize_outbox_payload(row.payload_json)
+        body = serialize_dispatch_message(dispatch)
+        if publisher is not None:
+            # Count calls even when INFO is disabled. A fresh confirm channel starts at one.
+            publisher.channel_publish_calls += 1
+        observation: AbstractContextManager[None] = nullcontext()
+        if headers is not None and _publish_logger.isEnabledFor(logging.INFO):
+            observation = _observe_publish(
+                connection,
+                {
+                    "slot": settings.control_ha_slot,
+                    "outbox_id": str(row.id),
+                    "execution_id": row.execution_id,
+                    "dispatch_generation": dispatch.dispatch_generation,
+                    "message_id": str(row.message_id),
+                    "lease_attempt": headers["x-dlr-publish-attempt"],
+                    "relay_connection": publisher.connection_serial
+                    if publisher is not None
+                    else None,
+                    "channel": getattr(channel, "channel_number", None),
+                    "expected_publish_seq": publisher.channel_publish_calls
+                    if publisher is not None
+                    else 1,
+                    **_connection_name_fields(connection),
+                },
+            )
+        with observation:
+            channel.basic_publish(
+                exchange=DISPATCH_EXCHANGE,
+                routing_key=row.routing_key,
+                body=body,
+                properties=properties,
+                mandatory=True,
+            )
         if publisher is None and getattr(channel, "is_open", True):
             # Keep the same deadline active through cleanup.  A graceful
             # channel close is allowed only while the disposable connection
@@ -942,7 +1120,9 @@ class RelayPublisher:
     def __init__(self, connection_factory: Callable[[], pika.BlockingConnection]) -> None:
         self._factory = connection_factory
         self._connection: pika.BlockingConnection | None = None
+        self.connection_serial: int | None = None
         self.channel: Any | None = None
+        self.channel_publish_calls = 0
         self._window: Any | None = None
         self._thread_id: int | None = None
         self._created_at = 0.0
@@ -972,6 +1152,8 @@ class RelayPublisher:
             self._window.__enter__()
             try:
                 self._connection = self._factory()
+                if settings.control_ha_slot is not None:
+                    self.connection_serial = next(_relay_connections)
             except Exception:
                 self.close()
                 raise
@@ -1017,6 +1199,8 @@ class RelayPublisher:
                 _close_connection_bounded(self._connection)
         finally:
             self._connection = self.channel = None
+            self.connection_serial = None
+            self.channel_publish_calls = 0
             self._targets.clear()
             if self._window is not None:
                 self._window.__exit__(None, None, None)
@@ -1100,7 +1284,7 @@ def _relay_once(
         connection = (
             publisher.connection(targets)
             if publisher is not None
-            else (connection_factory or rabbitmq.connect)()
+            else (connection_factory or _connect_relay)()
         )
     except Exception:
         _record_publish_failure("publish_timeout_or_connection")
@@ -1279,7 +1463,7 @@ async def outbox_relay_loop() -> None:
     """Repair pending Outbox rows while a Broker URL is configured."""
 
     owner = f"control-relay-{uuid.uuid4()}"
-    publisher = RelayPublisher(rabbitmq.connect)
+    publisher = RelayPublisher(_connect_relay)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dlr-outbox")
     loop = asyncio.get_running_loop()
 

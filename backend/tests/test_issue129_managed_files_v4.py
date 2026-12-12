@@ -10,10 +10,11 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from email.message import Message
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -279,6 +280,95 @@ def test_reaped_staging_cleanup_refuses_links_without_deleting_target(tmp_path):
     finally:
         os.close(directory)
     assert outside.read_bytes() == b"must remain" and (part / "input-00.txt").is_symlink()
+
+
+def _terminal_supervisor(monkeypatch, response, waits=(), check_live=None):
+    from dlr.worker import attempt_supervisor_v4 as module
+
+    acks = []
+    channel = SimpleNamespace(
+        send=lambda value: len(value),
+        close=lambda: None,
+        shutdown=lambda _how: None,
+    )
+    outcomes = list(waits)
+
+    def wait(**_kwargs):
+        outcome = outcomes.pop(0) if outcomes else 0
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    process = SimpleNamespace(wait=wait, poll=lambda: None)
+    live = SimpleNamespace(
+        _mutex=threading.Lock(),
+        _active=True,
+        _helper_inflight=True,
+        _execution_finished=False,
+        _root_lock=SimpleNamespace(borrow=lambda *_args: nullcontext()),
+        _runtime_root=object(),
+        _attempt_journal_root=object(),
+        _child_fd=1,
+    )
+    monkeypatch.setattr(module, "_receive_if_ready", lambda _sock: response)
+    monkeypatch.setattr(module, "_send", lambda _sock, value: acks.append(value))
+    monkeypatch.setattr(module, "_check_live", check_live or (lambda *_args, **_kwargs: None))
+    monkeypatch.setattr(module.cgroup_intent_v4, "_populated", lambda _fd: False)
+    return module.AttemptSupervisor(live, channel, process, sandbox_launch=True), acks
+
+
+@pytest.mark.parametrize("already_exited", [False, True])
+def test_supervisor_terminal_does_not_restart_reap_budget(monkeypatch, already_exited):
+    supervisor, acks = _terminal_supervisor(
+        monkeypatch,
+        {"event": "stopped", "cgroup_drained": True, "exit_code": 0},
+        waits=[subprocess.TimeoutExpired("supervisor", 0.001)] * (2 if already_exited else 3),
+    )
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    assert supervisor.collect(timeout=0.1).state == "pending"
+    now[0] += 2.9
+    assert supervisor.collect(timeout=0.1).state == "pending"
+    now[0] += 0.2
+    state = supervisor.collect(timeout=0.1).state
+    assert state == ("observed" if already_exited else "uncertain")
+    assert supervisor._closed and acks == [{"op": "ack_stopped"}]
+    assert supervisor._live._helper_inflight is not already_exited
+    assert supervisor._live._execution_finished is already_exited
+
+
+def test_supervisor_terminal_survives_short_observation_window(monkeypatch):
+    supervisor, acks = _terminal_supervisor(
+        monkeypatch,
+        {"event": "stopped", "cgroup_drained": True, "exit_code": 0},
+        waits=[subprocess.TimeoutExpired("supervisor", 0.001), 0],
+    )
+    first = supervisor.collect(timeout=0.5)
+    assert (first.state, first.code) == ("pending", "supervisor_exit_pending")
+    assert not supervisor._closed and acks == [{"op": "ack_stopped"}]
+
+    second = supervisor.collect(timeout=0.5)
+    assert second.state == "observed" and second.code == "cgroup_empty_supervisor_reaped"
+    assert second.exit_code == 0 and supervisor._closed
+    assert supervisor._live._execution_finished and not supervisor._live._helper_inflight
+    assert acks == [{"op": "ack_stopped"}]
+
+
+@pytest.mark.parametrize("case", ["not_drained", "nonzero_exit", "journal_changed"])
+def test_supervisor_terminal_verification_failure_stays_unknown(monkeypatch, case):
+    response = {"event": "stopped", "cgroup_drained": True, "exit_code": 0}
+    waits = [0]
+    check_live = None
+    if case == "not_drained":
+        response["cgroup_drained"] = False
+    elif case == "nonzero_exit":
+        waits = [1]
+    else:
+        check_live = Mock(side_effect=ValueError("cgroup journal changed"))
+    supervisor, _acks = _terminal_supervisor(monkeypatch, response, waits, check_live)
+    observation = supervisor.collect(timeout=0.5)
+    assert observation.state == "uncertain" and observation.code == "supervisor_stop_unverified"
+    assert supervisor._closed and not supervisor._live._execution_finished
 
 
 def test_normal_guardian_cannot_attest_preparation_failure():
@@ -1267,7 +1357,18 @@ def test_control_fd_is_really_closed_before_empty_headers_or_last_bytes(
         def rollback(self):
             pass
 
+        def commit(self):
+            ledger.append("commit")
+
+    ledger = []
+    monkeypatch.setattr(config.settings, "control_ha_slot", None)
     monkeypatch.setattr(db, "SessionLocal", Session)
+    monkeypatch.setattr(
+        managed_input_download_v4, "take_shared_stream", lambda _s, g: ledger.append(g.stream_id)
+    )
+    monkeypatch.setattr(
+        managed_input_download_v4, "close_shared_stream", lambda _s, sid: ledger.append(sid)
+    )
     grant = SimpleNamespace(
         package_kind=None,
         stream_id=uuid4(),
@@ -1335,6 +1436,7 @@ def test_control_fd_is_really_closed_before_empty_headers_or_last_bytes(
             assert ready["closed"] is True
         thread.join(timeout=2)
         assert observed == ["physically_closed"] and not errors
+        assert ledger == [grant.stream_id, "commit", grant.stream_id, "commit"]
         assert not thread.is_alive()
     finally:
         parent.close()

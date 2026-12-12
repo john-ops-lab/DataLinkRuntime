@@ -60,6 +60,14 @@ class ProcessStatus:
 class _RenewalRetry:
     finished: threading.Event = field(default_factory=threading.Event)
     confirmed: bool = False
+    rolled_back: bool = False
+
+
+class _RenewalPending(TokenFenceUnavailable):
+    def __init__(self, retry: _RenewalRetry, wait_until: float) -> None:
+        super().__init__("control authority unavailable")
+        self.retry = retry
+        self.wait_until = wait_until
 
 
 class ControlProcess:
@@ -107,19 +115,23 @@ class ControlProcess:
         self._last_clock = now
         return now
 
-    def _mark_unknown(self) -> None:
+    def _mark_unknown(self, *, renewal: _RenewalRetry | None = None) -> None:
         """Keep the prior deadline so a retry cannot extend unknown authority."""
         if self._pid != os.getpid():
             return
         with self._lock:
             if not self._stop.is_set():
                 self._state = "unknown"
+                if renewal is not None:
+                    self._renewal_retry = renewal
 
     @property
     def instance_id(self) -> UUID:
         return self._instance
 
-    def check_authority(self, *, wait_for_renewal_retry: bool = False) -> None:
+    def check_authority(
+        self, *, wait_for_renewal_retry: bool = False, request_deadline: float = math.inf
+    ) -> None:
         """Reject operations once this process cannot prove its local lease."""
         if self._pid != os.getpid():
             raise TokenFenceUnavailable("control authority unavailable")
@@ -130,26 +142,22 @@ class ControlProcess:
                 or not self._registered
                 or now is None
                 or self._confirmed_until is None
-                or now >= self._confirmed_until
+                or now >= min(self._confirmed_until, request_deadline)
             ):
                 raise TokenFenceUnavailable("control authority unavailable")
             retry = None
             if self._state != "registered":
-                if wait_for_renewal_retry and self._state == "unknown":
+                if self._state == "unknown":
                     retry = self._renewal_retry
                 if retry is None:
                     raise TokenFenceUnavailable("control authority unavailable")
-            wait_until = min(self._confirmed_until, now + _WORKER_RENEWAL_RETRY_WAIT_SECONDS)
+            wait_until = min(
+                self._confirmed_until, request_deadline, now + _WORKER_RENEWAL_RETRY_WAIT_SECONDS
+            )
+            if retry is not None and not (wait_for_renewal_retry and retry.rolled_back):
+                raise _RenewalPending(retry, wait_until)
         if retry is not None:
-            # This is only used before the caller's transaction has obtained
-            # a fence. Waiting cannot extend either process's old deadline.
-            if not retry.finished.wait(wait_until - now) or not retry.confirmed:
-                raise TokenFenceUnavailable("control authority unavailable")
-            with self._lock:
-                resumed = self._clock_locked()
-                if resumed is None or resumed >= wait_until:
-                    raise TokenFenceUnavailable("control authority unavailable")
-            self.check_authority()
+            self._await_renewal(retry, wait_until)
             return
         try:
             if (
@@ -159,6 +167,17 @@ class ControlProcess:
                 raise ValueError
         except Exception:
             raise TokenFenceUnavailable("control authority unavailable") from None
+
+    def _await_renewal(self, retry: _RenewalRetry, wait_until: float) -> None:
+        # The caller holds no database locks. Use the captured retry, retaining
+        # the old Control deadline and counting transaction close time.
+        with self._lock:
+            now = self._clock_locked()
+        if now is None or now >= wait_until:
+            raise TokenFenceUnavailable("control authority unavailable")
+        if not retry.finished.wait(wait_until - now) or not retry.confirmed:
+            raise TokenFenceUnavailable("control authority unavailable")
+        self.check_authority(request_deadline=wait_until)
 
     def capacity_compatible(self) -> bool:
         self.check_authority()
@@ -188,9 +207,12 @@ class ControlProcess:
         *,
         issue_credentials: bool = False,
         wait_for_renewal_retry: bool = False,
+        request_deadline: float = math.inf,
     ) -> Fence:
         """Acquire the database fence before taking any Worker business lock."""
-        self.check_authority(wait_for_renewal_retry=wait_for_renewal_retry)
+        self.check_authority(
+            wait_for_renewal_retry=wait_for_renewal_retry, request_deadline=request_deadline
+        )
         fence = acquire_worker_fence(
             session,
             self._deployment.authority,
@@ -198,7 +220,7 @@ class ControlProcess:
             instance_token=self._token,
             mode="issuance" if issue_credentials else "operation",
         )
-        self.check_authority()
+        self.check_authority(request_deadline=request_deadline)
         return fence
 
     def claim_child_identity(self) -> tuple[str, str, float]:
@@ -221,16 +243,18 @@ class ControlProcess:
                 raise TokenFenceUnavailable("control authority unavailable")
             return str(self._instance), self._token, self._confirmed_until
 
-    def worker_proof_authority(self, session: Session) -> lease_candidates.ProofAuthority:
+    def worker_proof_authority(
+        self, session: Session, *, request_deadline: float = math.inf
+    ) -> lease_candidates.ProofAuthority:
         """Bind signatures to the current authority and protected candidate storage."""
-        self.check_authority()
+        self.check_authority(request_deadline=request_deadline)
         if (
             candidate_storage.inspect_candidate_storage(session, expected_schema="public").state
             != "observed"
         ):
             raise TokenFenceUnavailable("worker proof unavailable")
         result = proof_authority.for_transaction(session, self._deployment)
-        self.check_authority()
+        self.check_authority(request_deadline=request_deadline)
         return result
 
     def observe_worker_candidate(
@@ -255,24 +279,44 @@ class ControlProcess:
         credential: str,
         instance_proof: str,
         action: AttemptActionBody,
+        *,
+        request_deadline: float | None = None,
+        lock_adapter: bool = True,
     ) -> str:
         """Observe a committed Attempt before returning its execution proof."""
-        with self._sessions() as session:
-            fence = self.worker_fence(session)
-            authority = self.worker_proof_authority(session)
-            proof = attempt_candidates._issue_in_session(
-                session,
-                expected=candidate,
-                credential=credential,
-                instance_proof=instance_proof,
-                action=action,
-                authority=authority,
-            )
-            fence.check()
-            self.check_authority()
-            session.rollback()
-        self.check_authority()
-        return proof.token
+        deadline = math.inf if request_deadline is None else request_deadline
+
+        def observe() -> str:
+            self.check_authority(request_deadline=deadline)
+            with self._sessions() as session:
+                try:
+                    fence = self.worker_fence(session)
+                    authority = self.worker_proof_authority(session)
+                    proof = attempt_candidates._issue_in_session(
+                        session,
+                        expected=candidate,
+                        credential=credential,
+                        instance_proof=instance_proof,
+                        action=action,
+                        authority=authority,
+                        lock_adapter=lock_adapter,
+                    )
+                    fence.check()
+                    self.check_authority(request_deadline=deadline)
+                finally:
+                    session.rollback()
+            self.check_authority(request_deadline=deadline)
+            return proof.token
+
+        try:
+            return observe()
+        except _RenewalPending as error:
+            if request_deadline is None:
+                raise
+            self._await_renewal(error.retry, min(error.wait_until, deadline))
+        # The prior readback is closed. Revalidate and sign the same committed
+        # candidate in a fresh transaction, at most once.
+        return observe()
 
     def start(self) -> None:
         # A forked child cannot reuse the parent's lifecycle or locks.
@@ -404,16 +448,15 @@ class ControlProcess:
 
     def _cycle(self) -> bool:
         """One commit-confirmed register/renew; False means terminal expiry."""
-        retry = None
+        retry = _RenewalRetry()
         try:
             try:
-                return self._cycle_once()
+                return self._cycle_once(retry=retry)
             except identity.RenewalRowLockTimeout:
                 # The failed session has rolled back and closed. Recheck the
                 # previous deadline and all authority in a fresh transaction.
-                retry = _RenewalRetry()
                 with self._lock:
-                    self._renewal_retry = retry
+                    retry.rolled_back = True
                 continuing = self._cycle_once()
                 with self._lock:
                     retry.confirmed = continuing and self._state == "registered"
@@ -422,20 +465,24 @@ class ControlProcess:
             self._mark_unknown()
             raise
         finally:
-            if retry is not None:
-                with self._lock:
+            with self._lock:
+                if self._renewal_retry is retry:
                     self._renewal_retry = None
                     retry.finished.set()
 
     @contextmanager
-    def _cycle_session(self, *, was_authorized: bool) -> Iterator[Session]:
+    def _cycle_session(
+        self, *, was_authorized: bool, retry: _RenewalRetry | None
+    ) -> Iterator[Session]:
         with self._sessions() as session:
             try:
                 yield session
             except identity.RenewalRowLockTimeout:
-                self._mark_unknown()
+                # Publish the interruption atomically with refusing authority.
+                # The retry can only run after known rollback and session close.
+                self._mark_unknown(renewal=retry if was_authorized else None)
                 session.rollback()
-                if not was_authorized:
+                if not was_authorized or retry is None:
                     raise identity.ControlIdentityUnavailable(
                         "control authority unavailable"
                     ) from None
@@ -445,7 +492,7 @@ class ControlProcess:
                 self._mark_unknown()
                 raise
 
-    def _cycle_once(self) -> bool:
+    def _cycle_once(self, *, retry: _RenewalRetry | None = None) -> bool:
         if self._pid != os.getpid():
             return False
         with self._lock:
@@ -471,7 +518,7 @@ class ControlProcess:
         ):
             self._mark_unknown()
             return True
-        with self._cycle_session(was_authorized=was_authorized) as session:
+        with self._cycle_session(was_authorized=was_authorized, retry=retry) as session:
             try_control_gate(session)
             session.execute(text("SET LOCAL statement_timeout = '2000ms'"))
             session.execute(text("SET LOCAL lock_timeout = '500ms'"))

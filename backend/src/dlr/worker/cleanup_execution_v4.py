@@ -23,7 +23,7 @@ from dlr.worker import (
     workspace_live_v4,
 )
 from dlr.worker.execution_supervision_v4 import ResultSnapshot, SupervisedExecution
-from dlr.worker.lease_session_v4 import _proof_deadline
+from dlr.worker.lease_session_v4 import WorkerLeaseError, _proof_deadline
 
 logger = logging.getLogger("dlr.worker.v4.cleanup")
 
@@ -193,7 +193,7 @@ def settle_execution(
                     raise ValueError("cleanup authority unavailable")
 
                 def exchange(
-                    operation: str, data: claim_http_v4._Cleanup, cutoff: float
+                    operation: str, data: claim_http_v4._Cleanup, cutoff: float, number: int
                 ) -> tuple[bytes, float, float]:
                     started = parent._require_before(cutoff)
                     io_deadline = min(cutoff, started + 5.0)
@@ -214,19 +214,50 @@ def settle_execution(
                     )
                     if result.state == "io_unknown":
                         parent._die()
+                    if result.state != "response" or result.status != 200 or number > 1:
+                        logger.warning(
+                            "fixed Worker cleanup outcome: operation=%s worker_id=%s "
+                            "execution_id=%s attempt_id=%s try=%s state=%s status=%s",
+                            operation,
+                            parent._worker_id,
+                            identity.execution_id,
+                            identity.attempt_id,
+                            number,
+                            result.state,
+                            result.status,
+                        )
                     finished = parent._require_before(cutoff)
                     if result.state != "response" or result.status != 200:
-                        raise ValueError("cleanup outcome unknown")
+                        raise WorkerLeaseError(
+                            "cleanup outcome unknown",
+                            status=result.status,
+                            unknown=result.state == "unknown",
+                        )
                     return result.body, started, finished
 
+                def wait_for_retry(error: WorkerLeaseError, cutoff: float) -> bool:
+                    if not error.transient or parent._lost.is_set() or owner._stop.is_set():
+                        return False
+                    remaining = cutoff - parent._now()
+                    return remaining > 0 and not parent._lost.wait(min(1.5, remaining))
+
                 cleanup_token = prepared.journal["cleanup_token"]
-                raw, started, finished = exchange(
-                    "stage",
-                    claim_http_v4._Cleanup(
-                        cleanup_token, parent._verification_key, str(intent_id), str(nonce)
-                    ),
-                    deadline,
+                stage_request = claim_http_v4._Cleanup(
+                    cleanup_token, parent._verification_key, str(intent_id), str(nonce)
                 )
+                # A lost reply may leave this exact intent committed. Keep the journal, proof
+                # and original instance cutoff for every replay, including transfer to peer Control.
+                number = 0
+                while True:
+                    if owner._stop.is_set() or parent._lost.is_set():
+                        raise WorkerLeaseError("cleanup authority unavailable")
+                    number += 1
+                    try:
+                        raw, started, finished = exchange("stage", stage_request, deadline, number)
+                        break
+                    except WorkerLeaseError as error:
+                        if not wait_for_retry(error, deadline):
+                            raise
                 response = parent._body(raw, {"cleanup_proof"})
                 proof = response["cleanup_proof"]
                 claims = verify_cleanup_intent_proof(
@@ -258,20 +289,31 @@ def settle_execution(
                     if journal_v4._read(directory, confirmed_name) != confirmed_record:
                         raise ValueError("cleanup journal unavailable")
                 parent._observation = (claims.observed_us, started, finished)
-                receipt_nonce = uuid4()
-                raw, started, finished = exchange(
-                    "finalize",
-                    claim_http_v4._Cleanup(
-                        cleanup_token,
-                        parent._verification_key,
-                        str(intent_id),
-                        str(nonce),
-                        proof,
-                        str(receipt_nonce),
-                        instance_proof,
-                    ),
-                    cutoff,
-                )
+                number = 0
+                while True:
+                    if owner._stop.is_set() or parent._lost.is_set():
+                        raise WorkerLeaseError("cleanup authority unavailable")
+                    receipt_nonce = uuid4()
+                    number += 1
+                    try:
+                        raw, started, finished = exchange(
+                            "finalize",
+                            claim_http_v4._Cleanup(
+                                cleanup_token,
+                                parent._verification_key,
+                                str(intent_id),
+                                str(nonce),
+                                proof,
+                                str(receipt_nonce),
+                                instance_proof,
+                            ),
+                            cutoff,
+                            number,
+                        )
+                        break
+                    except WorkerLeaseError as error:
+                        if not wait_for_retry(error, cutoff):
+                            raise
                 response = parent._body(raw, {"cleanup_receipt"})
                 receipt = verify_cleanup_receipt_proof(
                     response["cleanup_receipt"],

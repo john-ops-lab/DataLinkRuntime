@@ -1,16 +1,20 @@
 """Isolated W2 assignment, custody and v4 Claim with real PostgreSQL sessions."""
 
+import json
 import os
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from dlr.common.config import settings
@@ -45,6 +49,8 @@ from dlr.control.schemas.worker_pool import EnvironmentRule, PoolRoute
 from dlr.control.security import Principal
 from dlr.control.services import (
     attempt,
+    attempt_lease_candidates_v4,
+    claim_operations_v4,
     incident_disposition,
     infrastructure_dlq,
     outbox,
@@ -64,8 +70,10 @@ from dlr.control.services import (
     worker_reservation,
 )
 from dlr.control.services.attempt import V4AttemptAuthority
+from dlr.control.services.attempt_lease_candidates_v4 import AttemptCandidateRef
 from dlr.control.services.dispatch import serialize_dispatch_message
 from dlr.control.services.execution import cancel_execution
+from dlr.control.services.execution_cancellation import lock_reserved_subscription_scope
 from dlr.control.services.reliable_execution import accept_execution
 from dlr.control.services.worker_lease_candidates_v4 import (
     ProofAuthority,
@@ -79,6 +87,7 @@ from dlr.control.services.worker_remote_deployment_v4 import (
     RemoteDeploymentUnavailable,
     require_dedicated_deployment,
 )
+from test_issue129_control_ha_foundation import ha_authority  # noqa: F401
 from test_issue129_pool_routing import (
     pool_setup,  # noqa: F401
     register,
@@ -254,6 +263,72 @@ def _finish(factory, worker, message, proposal):
             wire_budget=worker_claim_v4.ClaimWireBudget(65536),
             proposal=proposal,
         )
+
+
+def test_reserved_result_locks_are_acquired_once_per_transaction(placement, monkeypatch):
+    from dlr.control.schemas.reliable_runtime import AttemptActionBody, AttemptResultBody
+    from dlr.control.services import attempt_result_intent_v4 as intents
+
+    factory, _, route, _, _ = placement
+    worker_id, authority, proof_context = _worker(placement)
+    with factory.begin() as session:
+        execution = _ordinary(session, route, "reserved-result-check")
+        assert execution.requires_worker_reservation
+        execution_id = execution.id
+        assert worker_reservation.reserve_execution(session, execution_id) is not None
+        message = outbox.deserialize_outbox_payload(_intent(session, execution_id).payload_json)
+    _, proposal = _prepare(factory, (worker_id, authority, proof_context), message)
+    assert proposal is not None
+    claimed = _finish(factory, (worker_id, authority, proof_context), message, proposal)
+    assert claimed.decision == "EXECUTE" and claimed.payload is not None
+    payload = claimed.payload
+    with factory() as session:
+        candidate = session.get(AttemptLeaseCandidateV4, payload.attempt_id)
+        assert candidate is not None
+        expected = AttemptCandidateRef(
+            worker_id,
+            payload.attempt_id,
+            candidate.instance_id,
+            candidate.instance_generation,
+            candidate.fencing_token,
+            candidate.revision,
+            candidate.candidate_id,
+        )
+    action = AttemptActionBody(
+        attempt_id=payload.attempt_id,
+        fencing_token=payload.fencing_token,
+        claim_token=payload.claim_token,
+    )
+    attempt_proof = attempt_lease_candidates_v4.issue_attempt_candidate_proof(
+        factory,
+        expected=expected,
+        credential=authority.credential,
+        instance_proof=proof_context.instance_proof,
+        action=action,
+        authority=proof_context.authority,
+    ).token
+    result = AttemptResultBody(**action.model_dump(), status="succeeded", output={"ok": True})
+    context = intents.ResultIntentContext(
+        worker_id,
+        payload.attempt_id,
+        authority.credential,
+        authority.instance_id,
+        authority.instance_generation,
+        proof_context.instance_proof,
+        attempt_proof,
+        result,
+        proof_context.authority,
+    )
+    snapshot = Mock(wraps=intents._snapshot)
+    monkeypatch.setattr(intents, "_snapshot", snapshot)
+    with factory.begin() as session:
+        ref = intents.stage_result_intent(session, context, max_body_bytes=100_000)
+    assert snapshot.call_count == 1
+    with factory.begin() as session:
+        observed = intents.observe_result_in_session(
+            session, context, ref, max_body_bytes=100_000, observation_nonce=uuid4()
+        )
+    assert observed.token and snapshot.call_count == 2
 
 
 def test_cutover_pauses_new_claim_and_fences_old_published_dispatch(placement):
@@ -953,6 +1028,8 @@ def test_unknown_confirm_and_reused_owner_cannot_revive_old_generation(placement
         assert _intent(session, execution_id, 2).status == "pending"
     decision, proposal = _prepare(factory, former, original_message)
     assert decision.decision == "ACK_NOOP" and decision.reason == "stale_generation"
+    assert decision._current_dispatch_generation == 2
+    assert "_current_dispatch_generation" not in decision.model_dump()
     assert proposal is None
     with factory() as session:
         current = outbox.deserialize_outbox_payload(_intent(session, execution_id, 2).payload_json)
@@ -1014,6 +1091,133 @@ def test_relay_does_not_finish_held_publish_after_worker_lease_floor(placement, 
         )
         assert _intent(session, execution_id).status == "pending"
         assert session.get(WorkerResourceReservation, reservation_id).status == "held"
+
+
+@pytest.mark.parametrize("change", ["healthy", "expired", "membership_revoked"])
+def test_reconcile_held_after_newer_heartbeat(placement, change):
+    factory, pool, route, _, _ = placement
+    worker = _worker(placement)
+    worker_id, auth, original = worker
+    with factory.begin() as setup:
+        execution_id = _ordinary(setup, route, "heartbeat-during-hold").id
+        held_id = worker_reservation.reserve_execution(setup, execution_id)
+        deadline = setup.get(WorkerResourceReservation, held_id).held_until
+        message = outbox.deserialize_outbox_payload(_intent(setup, execution_id).payload_json)
+    _, proposal = _prepare(factory, worker, message)
+    assert proposal is not None
+
+    with factory.begin() as observer:
+        # Batch reconciliation can acquire its xid before it reaches the Worker lock.
+        observer_xid = observer.scalar(select(func.txid_current()))
+        with factory.begin() as writer:
+            ref = stage_renewal_candidate(
+                writer,
+                worker_id=worker_id,
+                credential=auth.credential,
+                instance_id=auth.instance_id,
+                generation=auth.instance_generation,
+                authority=original.authority,
+                token=original.instance_proof,
+            )
+            if change == "expired":
+                writer.get(WorkerResourceReservation, held_id).held_until = (
+                    worker_availability.current_time(writer) - timedelta(seconds=1)
+                )
+            elif change == "membership_revoked":
+                writer.get(WorkerPoolMember, (pool["id"], worker_id)).enabled = False
+        signed = issue_committed_candidate_proof(
+            factory, expected=ref, credential=auth.credential, authority=original.authority
+        )
+        proof = worker_claim_v4.ClaimProofContext(original.authority, signed.token)
+        lease = observer.get(WorkerLeaseCandidateV4, worker_id)
+        assert observer_xid < lease.writer_xid
+        with pytest.raises(HTTPException) as refused:
+            worker_claim_v4.finalize_claim(
+                observer,
+                worker_id,
+                message,
+                auth,
+                proof_context=proof,
+                wire_budget=worker_claim_v4.ClaimWireBudget(65536),
+                proposal=proposal,
+            )
+        assert refused.value.detail["code"] == "worker_lease_unavailable"
+        assert worker_reservation.invalidate_held(observer, execution_id) == (change != "healthy")
+
+    with factory() as fresh:
+        execution = fresh.get(Execution, execution_id)
+        hold = fresh.get(WorkerResourceReservation, held_id)
+        assert execution.attempt_count == 0
+        if change != "healthy":
+            assert (execution.dispatch_generation, hold.status) == (2, "released")
+            return
+        assert (execution.dispatch_generation, hold.status, hold.held_until) == (
+            1,
+            "held",
+            deadline,
+        )
+        assert not worker_reservation.invalidate_held(fresh, execution_id)
+    final = _finish(factory, (worker_id, auth, proof), message, proposal)
+    assert final.decision == "EXECUTE"
+    with factory() as fresh:
+        assert fresh.get(Execution, execution_id).attempt_count == 1
+        assert fresh.get(WorkerResourceReservation, held_id).attempt_id == final.attempt_id
+
+
+def test_prepared_claim_finalize_with_expired_reservation(placement):
+    factory, _, route, _, _ = placement
+    worker = _worker(placement)
+    worker_id, authority, proof = worker
+    with factory.begin() as setup:
+        execution_id = _ordinary(setup, route, "prepared-claim-reservation-cutoff").id
+        held_id = worker_reservation.reserve_execution(setup, execution_id)
+        assert held_id is not None
+        held_until = setup.get(WorkerResourceReservation, held_id).held_until
+        message = outbox.deserialize_outbox_payload(_intent(setup, execution_id).payload_json)
+    prepared, proposal = _prepare(factory, worker, message)
+    assert prepared.decision == "EXECUTE" and proposal is not None
+
+    def finalize(session):
+        return worker_claim_v4.finalize_claim(
+            session,
+            worker_id,
+            message,
+            authority,
+            proof_context=proof,
+            wire_budget=worker_claim_v4.ClaimWireBudget(65536),
+            proposal=proposal,
+        )
+
+    with factory() as expired:
+        hold = expired.get(WorkerResourceReservation, held_id)
+        now = worker_availability.current_time(expired)
+        assert now < held_until
+        # The only data change is visible to this finalize transaction. Its
+        # production refusal must roll the change back with the Claim itself.
+        hold.held_until = now - timedelta(milliseconds=41)
+        expired.flush()
+        refused = finalize(expired)
+        assert (refused.decision, refused.reason, refused._diagnostic_detail) == (
+            "PAUSE_CONSUMER",
+            "worker_reservation_unavailable",
+            "reservation_invalid_at_entry",
+        )
+        assert not expired.in_transaction()
+
+    with factory() as valid:
+        hold = valid.get(WorkerResourceReservation, held_id)
+        assert (hold.held_until, hold.status, hold.attempt_id) == (held_until, "held", None)
+        assert valid.get(Execution, execution_id).attempt_count == 0
+        assert valid.get(ExecutionAttempt, proposal.attempt_id) is None
+        accepted = finalize(valid)
+        assert (accepted.decision, accepted.attempt_id) == ("EXECUTE", proposal.attempt_id)
+        assert hold.status == "claimed" and hold.attempt_id == proposal.attempt_id
+        valid.rollback()
+
+    with factory() as observer:
+        assert observer.get(ExecutionAttempt, proposal.attempt_id) is None
+        assert observer.get(Execution, execution_id).attempt_count == 0
+        assert observer.get(WorkerResourceReservation, held_id).status == "held"
 
 
 def test_claim_rechecks_capacity_and_attaches_attempt_only_on_commit(placement):
@@ -1213,6 +1417,21 @@ def test_t2_prepaid_handoff_rolls_back_completely_when_outbox_full(
         assert execution is not None
         execution_id = execution.id
     with session_factory() as session:
+        assert session.get(Execution, execution_id).attempt_count == 0
+        if batch:
+            assert session.get(SubscriptionExecutionBatch, execution_id).member_count == len(ids)
+        statements = []
+
+        def count_statement(_conn, _cursor, statement, _parameters, _context, _many):
+            statements.append(statement)
+
+        connection = session.connection()
+        event.listen(connection, "before_cursor_execute", count_statement)
+        lock_reserved_subscription_scope(session, execution_id)
+        event.remove(connection, "before_cursor_execute", count_statement)
+        session.rollback()
+    assert len(statements) <= 2 * len(ids) + 9
+    with session_factory() as session:
         execution = session.get(Execution, execution_id)
         intent = _intent(session, execution_id)
         assert intent.status == "awaiting_target" and intent.payload_json is None
@@ -1235,3 +1454,265 @@ def test_t2_prepaid_handoff_rolls_back_completely_when_outbox_full(
     _, proposal = _prepare(session_factory, worker, message)
     assert proposal is not None
     assert _finish(session_factory, worker, message, proposal).decision == "EXECUTE"
+
+
+def test_claim_cross_control_response_loss_and_redelivery(placement, ha_authority, monkeypatch):  # noqa: F811
+    from dlr.common import config
+    from dlr.control import db
+    from dlr.control.models import Credential, ExecutionCredentialBindingSnapshot
+    from dlr.control.services import business_credentials_v4 as credentials
+    from dlr.control.services import (
+        claim_child_v4 as child,
+    )
+    from dlr.control.services import (
+        claim_coordinator_v4 as coordinator,
+    )
+    from dlr.control.services import (
+        claim_envelope_v4,
+        control_cluster_identity,
+        control_declaration_v4,
+        worker_candidate_storage_preflight_v4,
+        worker_proof_authority_v4,
+        worker_token_fence_v4,
+    )
+    from dlr.control.services.secrets import encrypt_fields
+
+    factory, _, route, _, _ = placement
+    worker_id, auth, context = _worker(placement)
+    first_id, second_id = uuid4(), uuid4()
+    first_token, second_token = (control_cluster_identity.new_instance_token() for _ in range(2))
+    with factory.begin() as session:
+        for ident, token, slot in ((first_id, first_token, "a"), (second_id, second_token, "b")):
+            control_cluster_identity.register_control(
+                session, ha_authority, instance_id=ident, instance_token=token, ha_slot=slot
+            )
+        epoch = session.scalar(text("SELECT authority_epoch FROM control_cluster_authority"))
+        execution = _ordinary(session, route, "claim-handoff")
+        secret = Credential(
+            name="handoff-test", type="token", ciphertext=encrypt_fields({"token": "test-value"})
+        )
+        session.add(secret)
+        session.flush()
+        binding = dict(binding_id=1, credential_id=secret.id, env_key="API_TOKEN", field="token")
+        execution.credential_bindings_snapshot = [binding]
+        session.add(ExecutionCredentialBindingSnapshot(execution_id=execution.id, **binding))
+        worker = session.get(Worker, worker_id)
+        worker.isolation_capabilities = {
+            **worker.isolation_capabilities,
+            "business_credentials_v1": True,
+        }
+        member = session.scalar(
+            select(WorkerPoolMember).where(WorkerPoolMember.worker_id == worker_id)
+        )
+        member.credential_ids = [secret.id]
+        allowed = credentials.Policy(
+            (credentials.Grant(worker_id, worker.identity_id, (secret.id,)),)
+        )
+        monkeypatch.setattr(settings, "_business_credential_policy", allowed)
+        session.flush()
+        worker_reservation.reserve_execution(session, execution.id)
+        message = outbox.deserialize_outbox_payload(_intent(session, execution.id).payload_json)
+    deployment = control_declaration_v4.DeploymentDeclaration(ha_authority, epoch)
+    monkeypatch.setattr(settings, "control_ha_slot", "a")
+    monkeypatch.setattr(settings, "worker_v4_deployment_mode", "C")
+    monkeypatch.setattr(settings, "worker_token", ha_authority.worker_token)
+    monkeypatch.setattr(settings, "admin_token", ha_authority.admin_token)
+    monkeypatch.setattr(config, "settings", settings)
+    monkeypatch.setattr(child, "_clock", time.monotonic)
+    monkeypatch.setattr(coordinator, "_clock", time.monotonic)
+    monkeypatch.setattr(db, "SessionLocal", factory)
+    monkeypatch.setattr(control_declaration_v4, "read_declaration", lambda _: deployment)
+    monkeypatch.setattr(worker_proof_authority_v4, "for_transaction", lambda *_: context.authority)
+    # These portable tests run as the isolated test database owner, without Linux
+    # cgroups. Keep the production transaction fence, Claim IPC and proof observer.
+    monkeypatch.setattr(worker_token_fence_v4, "_database_fence", lambda _: None)
+    monkeypatch.setattr(
+        worker_candidate_storage_preflight_v4,
+        "inspect_candidate_storage",
+        lambda *_, **__: SimpleNamespace(state="observed"),
+    )
+    monkeypatch.setattr(claim_envelope_v4.ClaimEnvelope, "open", lambda **_: Mock())
+    monkeypatch.setattr(os, "pidfd_open", lambda *_: -1, raising=False)
+    errors = []
+
+    def spawn(_slot, sock, deadline, limit):
+        state = coordinator._Spawn(sock)
+
+        def run():
+            with sock:
+                sock.sendall(b"R")
+                try:
+                    binding = child._run(sock, limit)
+                    if binding is not None and settings.control_ha_slot is None:
+                        # Stand in for the retained result loop until the parent
+                        # hands off the slot. The Claim transaction above is real.
+                        try:
+                            request = child._read_frame(sock)
+                        except ValueError:  # The original reply was lost.
+                            return
+                        assert request["operation"] == "input"
+                        child._send_frame(
+                            sock,
+                            {
+                                "state": "input_ready",
+                                "size": 0,
+                                "closed": True,
+                                "stream_id": str(uuid4()),
+                                "control_deadline": request["control_deadline"],
+                            },
+                        )
+                        sock.recv(1)
+                except Exception as error:
+                    errors.append(error)
+
+        state.thread = Thread(target=run, daemon=True)
+        state.thread.start()
+        return state, SimpleNamespace(pid=1, poll=lambda: None if state.thread.is_alive() else 0)
+
+    def reap(_slot, process, pidfd, state):
+        if state is not None:
+            state.thread.join(timeout=2)
+            assert not state.thread.is_alive()
+        return True
+
+    monkeypatch.setattr(coordinator._ClaimSlot, "_spawn_child", spawn)
+    monkeypatch.setattr(coordinator._ClaimSlot, "_discard_unpublished", reap)
+
+    def observe(ref, credential, proof, action, *, request_deadline):
+        assert time.monotonic() < request_deadline
+        return attempt_lease_candidates_v4.issue_attempt_candidate_proof(
+            factory,
+            expected=ref,
+            credential=credential,
+            instance_proof=proof,
+            action=action,
+            authority=context.authority,
+        ).token
+
+    def process(ident, token):
+        return SimpleNamespace(
+            _sessions=factory,
+            check_authority=lambda: None,
+            claim_child_identity=lambda: (str(ident), token, time.monotonic() + 25),
+            observe_attempt_candidate=observe,
+            worker_fence=Mock(return_value=Mock()),
+            worker_proof_authority=Mock(return_value=context.authority),
+        )
+
+    first, peer = coordinator.ClaimCoordinator(), coordinator.ClaimCoordinator()
+    node_a, node_b = process(first_id, first_token), process(second_id, second_token)
+    identity = dict(
+        worker_id=worker_id,
+        instance_id=auth.instance_id,
+        generation=auth.instance_generation,
+        credential=auth.credential,
+        instance_proof=context.instance_proof,
+    )
+
+    def prepare(node, runtime, **overrides):
+        try:
+            entry = node.prepare(
+                runtime, **(identity | overrides), message=message, wire_budget=65536
+            )
+            return entry, b"".join(node.stream(entry))
+        except coordinator.ClaimUnavailable as error:
+            raise error from (errors[-1] if errors else error.__context__)
+
+    try:
+        with factory.begin() as session:
+            session.get(Worker, worker_id).scheduling_state = "draining"
+        assert json.loads(prepare(first, node_a)[1])["decision"] == "PAUSE_CONSUMER"
+        with factory.begin() as session:
+            assert (
+                session.scalar(
+                    select(func.count()).select_from(claim_operations_v4.ClaimOperationV4)
+                )
+                == 0
+            )
+            session.get(Worker, worker_id).scheduling_state = "active"
+        offered, wire = prepare(first, node_a)
+        assert json.loads(wire)["payload"]["secrets"] == {"API_TOKEN": "test-value"}
+        with pytest.raises(coordinator.ClaimUnavailable):
+            prepare(peer, node_b, instance_proof="expired")
+        assert errors.pop()
+        with monkeypatch.context() as changed:
+            changed.setattr(settings, "_business_credential_policy", credentials.Policy())
+            rejected, body = prepare(peer, node_b)
+            assert rejected.decision == "PAUSE_CONSUMER"
+            assert json.loads(body)["payload"] is None and b"test-value" not in body
+        duplicate, recovered_wire = prepare(peer, node_b)
+        assert duplicate.token == offered.token and recovered_wire == wire
+        assert duplicate.deadline <= offered.deadline + 0.01
+        peer.close()
+        peer = coordinator.ClaimCoordinator()
+        # Only the shared record survives. Allow two genuine finalize requests
+        # to race at the operation lock after each child has completed admission.
+        first.close()
+        first = coordinator.ClaimCoordinator()
+
+        def lose_response(*args, **kwargs):
+            observe(*args, **kwargs)
+            raise OSError("test response lost")
+
+        node_a.observe_attempt_candidate = lose_response
+        at_finalize = Event()
+        race = Barrier(2)
+        finalize = coordinator._ClaimSlot.finalize
+
+        def simultaneous(slot, **request):
+            at_finalize.set()
+            race.wait(timeout=3)
+            return finalize(slot, **request)
+
+        with monkeypatch.context() as synchronized, ThreadPoolExecutor(max_workers=2) as pool:
+            synchronized.setattr(coordinator._ClaimSlot, "finalize", simultaneous)
+            lost = pool.submit(first.finalize, process=node_a, token=offered.token, **identity)
+            assert at_finalize.wait(3)
+            received = pool.submit(peer.finalize, process=node_b, token=offered.token, **identity)
+            with pytest.raises(coordinator.ClaimUnavailable):
+                lost.result(timeout=7)
+            assert received.result(timeout=7)
+        with factory() as session:
+            row = session.scalar(select(claim_operations_v4.ClaimOperationV4))
+            assert row.state == "committed" and row.attempt_id == json.loads(wire)["attempt_id"]
+        node_a.observe_attempt_candidate = observe
+        with monkeypatch.context() as revoked:
+            revoked.setattr(settings, "_business_credential_policy", credentials.Policy())
+            with pytest.raises(coordinator.ClaimUnavailable):
+                first.finalize(process=node_a, token=offered.token, **identity)
+        proof = first.finalize(process=node_a, token=offered.token, **identity)
+        assert proof
+        assert json.loads(prepare(peer, node_b)[1])["decision"] == "ACK_NOOP"
+        with monkeypatch.context() as single:
+            single.setattr(settings, "control_ha_slot", None)
+            until = time.time_ns() + 4_000_000_000
+            replay = dict(process=node_a, token=offered.token, confirm_until_ns=until, **identity)
+            assert first.finalize(**replay)
+            retained = first._slots[0]._result
+            assert retained is not None
+            with pytest.raises(coordinator.ClaimUnavailable):
+                first.finalize(**{**replay, "token": "z" * 43})
+            for changed in (until - 6_000_000_000, until + 6_000_000_000, None):
+                with pytest.raises(coordinator.ClaimUnavailable):
+                    first.finalize(**{**replay, "confirm_until_ns": changed})
+                assert first._slots[0]._result is retained and not retained.closed
+            # Discard the first response. Retry the exact operation inside the
+            # original window, re-establishing the input and result channel.
+            assert first.finalize(**replay)
+            resumed = first._slots[0]._result
+            assert retained.closed and resumed is not None and resumed is not retained
+            assert resumed.pending_stage == retained.pending_stage
+            assert resumed.input_cutoff <= retained.input_cutoff
+            stream = first.begin_input(
+                node_a, metadata={**resumed.pending_stage, "operation": "input", "artifact_id": 4}
+            )
+            assert stream.closed and resumed.claim_digest is None
+            with pytest.raises(coordinator.ClaimUnavailable):
+                first.finalize(**replay)
+            assert first._slots[0]._result is resumed and not resumed.closed
+        with factory() as session:
+            assert session.scalar(select(func.count()).select_from(ExecutionAttempt)) == 1
+            assert session.scalar(select(AttemptLeaseCandidateV4.revision)) == 1
+    finally:
+        first.close()
+        peer.close()

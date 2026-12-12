@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -11,7 +12,8 @@ import socket
 import struct
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from dlr.common.worker_protocol_v4 import WORKER_FORCE_STOP_CODE
@@ -22,6 +24,18 @@ from dlr.worker.attempt_session_v4 import (
     AttemptLeaseSession,
 )
 from dlr.worker.client import V4Renewal, _v4_lease_clock
+
+# Renew while work is still supervised so a natural exit has time for the
+# local result handoff. The result start margin covers two bounded result
+# requests after the watchdog refreshes both proofs.
+_RESULT_HANDOFF_RESERVE_SECONDS = 12.0
+_RESULT_HANDOFF_START_SECONDS = 24.0
+
+if TYPE_CHECKING:
+    from dlr.worker.result_exchange_v4 import ResultAuthority
+
+
+logger = logging.getLogger("dlr.worker.v4.supervision")
 
 
 @dataclass(frozen=True)
@@ -46,6 +60,7 @@ class ResultSnapshot:
     body_mac: bytes = field(repr=False)
     identity: tuple[int, int, int] = field(repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    authority: ResultAuthority | None = field(default=None, repr=False)
     intent: object | None = field(default=None, repr=False)
     receipt: str | None = field(default=None, repr=False)
     finalization_id: UUID | None = field(default=None, repr=False)
@@ -111,7 +126,11 @@ class _OutputCollector:
                         if len(target) + len(chunk) > 8192:
                             raise ValueError("sandbox output unavailable")
                         target.extend(chunk)
-        except BaseException:
+        except BaseException as error:
+            logger.warning(
+                "fixed Worker execution output collector failed: error=%s",
+                type(error).__name__,
+            )
             self._failed = True
             self._stop.set()
         finally:
@@ -150,6 +169,9 @@ class SupervisedExecution:
         self._staged, self._supervisor, self._streams = staged, supervisor, streams
         self._collector, self._stop = collector, stop
         self._execution_deadline = execution_deadline
+        # Helper preparation and first release are one launch. Only the two
+        # discretionary renewals share this budget, under _renewal_lock.
+        self._launch_renewals_left = 2
         self._done = threading.Event()
         self._physical_done = threading.Event()
         self._watchdog_failed = threading.Event()
@@ -165,52 +187,150 @@ class SupervisedExecution:
 
     def _renew(self) -> None:
         attempt = self._staged.prepared.attempt
+        phase = "wait"
         try:
             while not self._done.is_set():
+                if self._force_stopping.is_set():
+                    return
                 now = _v4_lease_clock()
                 deadline = attempt.local_deadline()
                 if now >= deadline or self._stop.is_set():
                     raise ValueError("Attempt authority unavailable")
-                delay = min(
-                    float(self._staged.prepared.renew_seconds), max(0.1, deadline - now - 2)
-                )
-                end = now + delay
-                while not self._done.is_set() and not self._stop.is_set():
-                    remaining = end - _v4_lease_clock()
-                    if remaining <= 0:
-                        break
-                    self._done.wait(min(remaining, 0.2))
-                if self._done.is_set():
-                    return
-                if self._stop.is_set():
-                    raise ValueError("Attempt stopped")
-                with self._renewal_lock:
-                    if self._force_stopping.is_set() or self._done.is_set():
+                remaining = deadline - now
+                if self._physical_done.is_set():
+                    if remaining > _RESULT_HANDOFF_START_SECONDS:
+                        self._done.wait(min(remaining - _RESULT_HANDOFF_START_SECONDS, 0.2))
+                        continue
+                    with self._renewal_lock:
+                        if self._force_stopping.is_set() or self._done.is_set():
+                            return
+                        self._renew_result_authority(attempt)
+                        if self._done.is_set():
+                            return
+                        remaining = attempt.local_deadline() - _v4_lease_clock()
+                        if remaining <= 0:
+                            raise ValueError("Attempt result authority unavailable")
+                    # Short legal leases may never reach the scheduling target.
+                    self._done.wait(min(1.0, remaining / 2))
+                    continue
+                renew_seconds = float(self._staged.prepared.renew_seconds)
+                if not self._staged.preparation_only:
+                    renew_seconds = min(renew_seconds, 5.0)
+                normal_at = now + min(renew_seconds, max(0.1, remaining - 2.0))
+                early_at = normal_at
+                if not self._staged.preparation_only:
+                    # The successor guard can still equal the previous deadline.
+                    # Avoid a tight loop while the instance guard catches up.
+                    early_at = min(
+                        normal_at, now + max(1.0, remaining - _RESULT_HANDOFF_RESERVE_SECONDS)
+                    )
+                for end in (early_at, normal_at):
+                    while not self._done.is_set() and not self._stop.is_set():
+                        remaining = end - _v4_lease_clock()
+                        if remaining <= 0:
+                            break
+                        self._done.wait(min(remaining, 0.2))
+                    if self._done.is_set():
                         return
-                    renewed = self._renew_supervisor(attempt)
-                    if (
-                        renewed is not None
-                        and renewed - _v4_lease_clock() > 2.5
-                        and attempt.progress(self._collector.take_progress())
-                    ):
-                        raise ValueError("Attempt cancelled")
-        except AttemptForceStopRequested as error:
-            self._request_force_stop(error.operation_id)
-        except BaseException:
+                    if self._stop.is_set():
+                        raise ValueError("Attempt stopped")
+                    with self._renewal_lock:
+                        if self._force_stopping.is_set() or self._done.is_set():
+                            return
+                        if end < normal_at and self._physical_done.is_set():
+                            break
+                        phase = "supervisor_renewal"
+                        renewed = self._renew_supervisor(attempt)
+                        if (
+                            renewed is not None
+                            and renewed - _v4_lease_clock() > 2.5
+                            and attempt.progress(self._collector.take_progress())
+                        ):
+                            raise ValueError("Attempt cancelled")
+                        phase = "wait"
+                    break
+        except AttemptForceStopRequested:
+            return
+        except BaseException as error:
+            logger.warning(
+                "fixed Worker renewal watchdog failed: phase=%s error=%s",
+                phase,
+                type(error).__name__,
+            )
             self._watchdog_failed.set()
             self._stop.set()
             self._supervisor.request_stop()
 
+    def _renew_attempt(self, attempt: AttemptLeaseSession) -> None:
+        # All callers hold the renewal lock. Publish the stop before another
+        # thread can try a handoff or start another renewal.
+        try:
+            attempt.renew()
+        except AttemptForceStopRequested as error:
+            self._request_force_stop(error.operation_id)
+            raise
+
+    def _renew_result_authority(self, attempt: AttemptLeaseSession) -> None:
+        """Advance the coupled instance/Attempt guards within the live deadline."""
+        phase = "instance_heartbeat"
+        try:
+            with attempt._parent.renewal_guard():
+                for _ in range(2):
+                    phase = "instance_heartbeat"
+                    attempt._parent.heartbeat(stop=self._stop)
+                    phase = "after_instance_heartbeat"
+                    if attempt.local_deadline() - _v4_lease_clock() > _RESULT_HANDOFF_START_SECONDS:
+                        return
+                    phase = "attempt_renewal"
+                    self._renew_attempt(attempt)
+                    phase = "after_attempt_renewal"
+                    if attempt.local_deadline() - _v4_lease_clock() > _RESULT_HANDOFF_START_SECONDS:
+                        return
+        except AttemptForceStopRequested:
+            raise
+        except Exception as error:
+            logger.warning(
+                "fixed Worker result authority unavailable: phase=%s error=%s",
+                phase,
+                type(error).__name__,
+            )
+            raise
+
     def _renew_supervisor(self, attempt: AttemptLeaseSession) -> float | None:
-        attempt.renew()
+        phase = "instance_heartbeat"
+        try:
+            with attempt._parent.renewal_guard():
+                attempt._parent.heartbeat(stop=self._stop)
+                phase = "attempt_renewal"
+                self._renew_attempt(attempt)
+        except AttemptForceStopRequested:
+            raise
+        except Exception as error:
+            logger.warning(
+                "fixed Worker supervisor renewal authority unavailable: phase=%s error=%s",
+                phase,
+                type(error).__name__,
+            )
+            raise
         if self._physical_done.is_set():
+            logger.warning("fixed Worker supervisor renewal unavailable: phase=physical_done")
             return None
         deadline = min(attempt.local_deadline(), self._execution_deadline)
+        phase = "supervisor_renewal"
         if self._supervisor.renew(
             V4Renewal("renewed", deadline),
             send_with_authority=lambda send: attempt.send_with_authority(send, deadline=deadline),
         ):
             return deadline
+        logger.warning(
+            "fixed Worker supervisor renewal unavailable: phase=%s process_status=%s "
+            "stop_requested=%s closed=%s probe_state=%s",
+            phase,
+            self._supervisor._process.poll(),
+            self._supervisor._stop_requested.is_set(),
+            self._supervisor._closed,
+            self._supervisor._probe_state,
+        )
         observation = self._supervisor.collect(timeout=2.0)
         if observation.code != "cgroup_empty_supervisor_reaped":
             raise ValueError("supervisor unavailable")
@@ -218,6 +338,52 @@ class SupervisedExecution:
             self._observation = observation
             self._physical_done.set()
         return None
+
+    def renew_launch_guard(self) -> bool:
+        """Extend a short predecessor before helper startup can consume its margin."""
+        attempt = self._staged.prepared.attempt
+        with self._renewal_lock:
+            while self._launch_renewals_left:
+                if self._stop.is_set() or self._force_stopping.is_set():
+                    logger.warning(
+                        "fixed Worker launch guard unavailable: phase=stop stop=%s "
+                        "force_stopping=%s",
+                        self._stop.is_set(),
+                        self._force_stopping.is_set(),
+                    )
+                    return False
+                if not attempt.can_advance_launch_guard(
+                    _RESULT_HANDOFF_RESERVE_SECONDS, self._execution_deadline
+                ):
+                    return True
+                self._launch_renewals_left -= 1
+                try:
+                    if self._renew_supervisor(attempt) is None:
+                        logger.warning("fixed Worker launch guard unavailable: phase=renewal")
+                        return False
+                except AttemptForceStopRequested:
+                    logger.warning("fixed Worker launch guard unavailable: phase=force_stop")
+                    return False
+            if self._stop.is_set() or self._force_stopping.is_set():
+                logger.warning(
+                    "fixed Worker launch guard unavailable: phase=final_stop stop=%s "
+                    "force_stopping=%s",
+                    self._stop.is_set(),
+                    self._force_stopping.is_set(),
+                )
+                return False
+            return True
+
+    def release_first_sandbox(self) -> bool:
+        """Recheck the predecessor after helper startup, then release its gate."""
+        attempt = self._staged.prepared.attempt
+        if not self.renew_launch_guard():
+            logger.warning("fixed Worker first sandbox release unavailable: phase=renewal")
+            return False
+        released = self._supervisor.release_sandbox(send_with_authority=attempt.send_with_authority)
+        if not released:
+            logger.warning("fixed Worker first sandbox release unavailable: phase=helper")
+        return released
 
     def release_go_runtime(self) -> bool:
         """Obtain fresh Control authority after the build has fully stopped."""
@@ -227,8 +393,7 @@ class SupervisedExecution:
                 return False
             try:
                 deadline = self._renew_supervisor(attempt)
-            except AttemptForceStopRequested as error:
-                self._request_force_stop(error.operation_id)
+            except AttemptForceStopRequested:
                 return False
             if deadline is None:
                 return False
@@ -251,6 +416,7 @@ class SupervisedExecution:
         if observation.state == "pending":
             return ExecutionObservation("pending", "execution_running")
         if observation.code != "cgroup_empty_supervisor_reaped":
+            logger.warning("fixed Worker execution stop unverified: code=%s", observation.code)
             self._stop.set()
             return ExecutionObservation("unknown", "execution_stop_unverified")
         with self._lock:
@@ -258,6 +424,10 @@ class SupervisedExecution:
             self._physical_done.set()
         output = self._collector.finish(timeout)
         if output is None or self._watchdog_failed.is_set():
+            logger.warning(
+                "fixed Worker execution output unverified: watchdog_failed=%s",
+                self._watchdog_failed.is_set(),
+            )
             self._stop.set()
             return ExecutionObservation("unknown", "execution_output_unverified")
         stdout, truncated, diagnostic, usage = output
@@ -286,15 +456,40 @@ class SupervisedExecution:
         )
 
     def stop_watchdog(self) -> bool:
-        """Stop after result and cleanup settlement, never as a cleanup receipt."""
+        """Quiesce renewal before sealing the outcome, retaining a verified stop order."""
         if self._pid != os.getpid():
             return False
-        self._done.set()
+        attempt = self._staged.prepared.attempt
+        with self._renewal_lock:
+            if not self._done.is_set():
+                phase = "handoff_live"
+                try:
+                    if not self._force_stopping.is_set() and not self._stop.is_set():
+                        remaining = attempt.local_deadline() - _v4_lease_clock()
+                        if remaining <= _RESULT_HANDOFF_START_SECONDS:
+                            phase = "renewal"
+                            self._renew_result_authority(attempt)
+                        phase = "handoff_final_live"
+                        if attempt.local_deadline() <= _v4_lease_clock():
+                            raise ValueError("Attempt authority expired")
+                except AttemptForceStopRequested:
+                    pass  # The physical stop order was recorded under this lock.
+                except Exception as error:
+                    if phase != "renewal":  # The renewal reports its own failing stage.
+                        logger.warning(
+                            "fixed Worker result authority unavailable: phase=%s error=%s",
+                            phase,
+                            type(error).__name__,
+                        )
+                    self._watchdog_failed.set()
+                    self._stop.set()
+                finally:
+                    self._done.set()
         self._watchdog.join(timeout=6)
         if self._watchdog.is_alive():
             return False
         self._streams.close()
-        return not self._watchdog_failed.is_set()
+        return not self._stop.is_set() and not self._watchdog_failed.is_set()
 
     def build_result(self) -> ResultSnapshot | None:
         """Create a sealed result only after the exact supervisor was reaped."""
@@ -304,8 +499,20 @@ class SupervisedExecution:
             if self._snapshot is not None:
                 return self._snapshot
             observed = self.observe(timeout=2.0)
-            if observed.state != "observed" or self._stop.is_set():
+            if observed.state != "observed" or self._stop.is_set() or not self.stop_watchdog():
                 return None
+            if self._force_stopping.is_set():
+                # The final renewal can return a stop order after observe() read the exit.
+                # Preserve the verified physical stop even if result authority expires.
+                from dlr.worker import recovery_checkpoint_v4
+
+                try:
+                    recovery_checkpoint_v4.persist_force_stopped(self)
+                except BaseException:
+                    self._staged.cgroup._budget._mark_claim_receive_accounting_unknown()
+                    self._stop.set()
+                    raise
+                observed = replace(observed, exit_code=None, stop_reason=WORKER_FORCE_STOP_CODE)
             staged, attempt = self._staged, self._staged.prepared.attempt
             live, workspace = staged.cgroup, staged.workspace
             ticket = channel = child_channel = None
@@ -450,6 +657,7 @@ class SupervisedExecution:
                 transferred = True
                 return snapshot
             except BaseException as error:
+                logger.warning("fixed Worker result build failed: error=%s", type(error).__name__)
                 live._budget._mark_claim_receive_accounting_unknown()
                 self._stop.set()
                 self._unresolved.append((ticket, pidfd, channel, child_channel, result_fd))
@@ -493,6 +701,11 @@ def start_execution(
             staged, initial, execution_deadline=execution_deadline
         )
         if observation.code != "supervisor_started" or supervisor is None or streams is None:
+            logger.warning(
+                "fixed Worker supervisor start unavailable: state=%s code=%s",
+                observation.state,
+                observation.code,
+            )
             return None
         collector = _OutputCollector(
             streams,
@@ -521,15 +734,26 @@ def start_execution(
             if observed.state != "observed" or observed.stop_reason != expected:
                 raise ValueError("preparation stop unavailable")
             return owner
-        if not supervisor.prepare_sandbox() or not supervisor.release_sandbox(
-            send_with_authority=attempt.send_with_authority
+        if (
+            not owner.renew_launch_guard()
+            or not supervisor.prepare_sandbox()
+            or not owner.release_first_sandbox()
         ):
             # The original execution timer can win during preparation. Only
             # the supervisor's exact cutoff plus reaped/empty-cgroup and output
             # observations permit the normal timed-out result path. An IPC,
             # parent or authority failure still retains unknown responsibility.
             observed = owner.observe(timeout=2.0)
-            if observed.state != "observed" or observed.stop_reason != "execution_cutoff":
+            if observed.state != "observed" or observed.stop_reason not in {
+                "execution_cutoff",
+                WORKER_FORCE_STOP_CODE,
+            }:
+                logger.warning(
+                    "fixed Worker execution gate unavailable: state=%s code=%s stop_reason=%s",
+                    observed.state,
+                    observed.code,
+                    observed.stop_reason,
+                )
                 raise ValueError("execution gate unavailable")
         elif staged.prepared.dispatch.get("language") == "go":
             # The Watchdog continues renewing the same Attempt while building.
@@ -553,6 +777,7 @@ def start_execution(
             raise ValueError("compiled runtime gate unavailable")
         return owner
     except BaseException as error:
+        logger.warning("fixed Worker execution start failed: error=%s", type(error).__name__)
         stop.set()
         if supervisor is not None:
             supervisor.request_stop()

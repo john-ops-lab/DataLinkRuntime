@@ -450,11 +450,13 @@ def _update_control(
     token_digest = _token_digest(instance_token)
     try:
         authority = _authority(session, declaration)
+        # Lease renewal changes no key and must coexist with transaction fences.
         try:
             row = (
                 session.execute(
                     text(
-                        "SELECT * FROM control_process_instances WHERE instance_id = :id FOR UPDATE"
+                        "SELECT * FROM control_process_instances WHERE instance_id = :id "
+                        + ("FOR UPDATE" if revoke else "FOR NO KEY UPDATE")
                     ),
                     {"id": instance_id},
                 )
@@ -462,15 +464,25 @@ def _update_control(
                 .one_or_none()
             )
         except OperationalError as error:
-            # 55P03 also covers table and index locks. An absent or unrecognized
-            # server diagnostic stays on the ordinary fail-closed path.
-            context = getattr(getattr(error.orig, "diag", None), "context", None)
+            # Multiple tuple waits can exhaust the statement budget even if
+            # each wait fits lock_timeout. Recognize only this read-only
+            # renewal lock, with a diagnostic that distinguishes cancellation.
+            diagnostic = getattr(error.orig, "diag", None)
+            context = getattr(diagnostic, "context", None)
+            sqlstate = getattr(error.orig, "sqlstate", None)
             if (
                 not revoke
                 and not error.connection_invalidated
-                and getattr(error.orig, "sqlstate", None) == "55P03"
                 and isinstance(context, str)
                 and _INSTANCE_TUPLE_WAIT.fullmatch(context)
+                and (
+                    sqlstate == "55P03"
+                    or (
+                        sqlstate == "57014"
+                        and getattr(diagnostic, "message_primary", None)
+                        == "canceling statement due to statement timeout"
+                    )
+                )
             ):
                 raise RenewalRowLockTimeout("control instance row lock timed out") from None
             raise
@@ -483,6 +495,23 @@ def _update_control(
         ):
             raise _invalid()
         if row["lease_until"] <= now:
+            row = (
+                session.execute(
+                    text(
+                        "SELECT * FROM control_process_instances WHERE instance_id = :id FOR UPDATE"
+                    ),
+                    {"id": instance_id},
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if (
+                row is None
+                or row["revoked"]
+                or (not revoke and row.get("ha_slot") != ha_slot)
+                or not _existing_is_same(row, declaration, authority, token_digest)
+            ):
+                raise _invalid()
             return _record_expired(session, instance_id)
         expires = now if revoke else now + timedelta(seconds=LEASE_SECONDS)
         session.execute(
@@ -536,7 +565,7 @@ def assert_live_control(
         authority = _authority(session, declaration)
         row = (
             session.execute(
-                text("SELECT * FROM control_process_instances WHERE instance_id=:id FOR SHARE"),
+                text("SELECT * FROM control_process_instances WHERE instance_id=:id FOR KEY SHARE"),
                 {"id": instance_id},
             )
             .mappings()

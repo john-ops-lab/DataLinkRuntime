@@ -13,11 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from fastapi import HTTPException
 from sqlalchemy import BigInteger, inspect, literal_column, select
 from sqlalchemy.orm import Session, object_session, sessionmaker
+from starlette.exceptions import HTTPException
 
+from dlr.common.attempt_lease_proof_wire_v4 import verify_attempt_proof_signature
 from dlr.common.config import settings
+from dlr.common.worker_protocol_v4 import V4_LEASE_CLOCK_MARGIN_NS
 from dlr.control.models import (
     AdapterExecutionSlot,
     AttemptLeaseCandidateV4,
@@ -48,7 +50,9 @@ from dlr.control.services.worker_lease_candidates_v4 import (
 from dlr.control.services.worker_lease_candidates_v4 import (
     _binding as _instance_binding,
 )
-from dlr.control.services.worker_lease_proof_v4 import verify_observation_proof
+from dlr.control.services.worker_lease_proof_v4 import _timestamp, verify_observation_proof
+
+_PROOF_MARGIN = timedelta(microseconds=V4_LEASE_CLOCK_MARGIN_NS // 1000)
 
 
 class AttemptLeaseCandidateError(Exception):
@@ -231,7 +235,7 @@ def stage_initial_attempt_candidate(
         nominal = min(attempt.lease_expires_at, instance.nominal_until, instance.guard_until)
         if expires is not None:
             nominal = min(nominal, expires)
-        if nominal <= now or (
+        if nominal <= now + _PROOF_MARGIN or (
             attempt.recovery_not_before is not None and attempt.recovery_not_before < nominal
         ):
             raise AttemptLeaseCandidateError("Attempt lease unavailable")
@@ -260,7 +264,7 @@ def stage_initial_attempt_candidate(
             session, attempt.worker_id, credential, after
         )
         _check_instance_at(instance, authority, instance_proof, after)
-        if after >= nominal:
+        if after + _PROOF_MARGIN >= nominal:
             raise AttemptLeaseCandidateError("Attempt lease unavailable")
         return _ref(row)
     except (HTTPException, LeaseCandidateError, worker_credentials.WorkerCredentialError):
@@ -278,6 +282,7 @@ def _locked_candidate(
     instance_proof: str,
     action: AttemptActionBody,
     authority: ProofAuthority,
+    lock_adapter: bool = True,
 ) -> tuple[ExecutionAttempt, AdapterExecutionSlot, AttemptLeaseCandidateV4, WorkerLeaseCandidateV4]:
     if (
         type(authority) is not ProofAuthority
@@ -294,7 +299,11 @@ def _locked_candidate(
         raise AttemptLeaseCandidateError("Attempt lease unavailable")
     try:
         execution, _adapter, current, slot = attempt._lock_attempt_context(
-            session, worker_id, attempt_id, existing_only=True
+            session,
+            worker_id,
+            attempt_id,
+            existing_only=True,
+            lock_adapter=lock_adapter,
         )
         state = validate_v4_attempt_locked(
             session,
@@ -364,6 +373,7 @@ def validate_current_attempt_proof(
     action: AttemptActionBody,
     authority: ProofAuthority,
     _allow_stopped_for_signal: bool = False,
+    lock_adapter: bool = True,
 ) -> AttemptLeaseCandidateV4:
     """Check both proofs under locks; the caller retains them until commit."""
     current, slot, row, instance = _locked_candidate(
@@ -376,6 +386,7 @@ def validate_current_attempt_proof(
         instance_proof=instance_proof,
         action=action,
         authority=authority,
+        lock_adapter=lock_adapter,
     )
     del current, slot
     try:
@@ -407,6 +418,7 @@ def _issue_in_session(
     instance_proof: str,
     action: AttemptActionBody,
     authority: ProofAuthority,
+    lock_adapter: bool = True,
 ) -> IssuedAttemptLeaseProof:
     if type(expected) is not AttemptCandidateRef:
         raise AttemptLeaseCandidateError("Attempt lease unavailable")
@@ -421,6 +433,7 @@ def _issue_in_session(
             instance_proof=instance_proof,
             action=action,
             authority=authority,
+            lock_adapter=lock_adapter,
         )
         if _ref(row) != expected:
             raise AttemptLeaseCandidateError("Attempt lease unavailable")
@@ -491,6 +504,7 @@ def stage_attempt_renewal(
         instance_proof=instance_proof,
         action=action,
         authority=authority,
+        lock_adapter=False,
     )
     try:
         execution = session.get(Execution, current.execution_id)
@@ -501,10 +515,41 @@ def stage_attempt_renewal(
             session, worker_id, credential, now
         )
         _check_instance_at(instance, authority, instance_proof, now)
-        if row.revision >= 2**63 - 1 or not verify_attempt_lease_proof(
-            token=attempt_proof, key=authority.key, binding=old, database_now=now
-        ):
+        signed = verify_attempt_proof_signature(attempt_proof, authority.public_key)
+        if signed is None or row.revision >= 2**63 - 1:
             raise AttemptLeaseCandidateError("Attempt lease unavailable")
+        if row.revision == signed.revision:
+            if not verify_attempt_lease_proof(
+                token=attempt_proof, key=authority.key, binding=old, database_now=now
+            ):
+                raise AttemptLeaseCandidateError("Attempt lease unavailable")
+        elif row.revision != signed.revision + 1:
+            raise AttemptLeaseCandidateError("Attempt lease unavailable")
+        if row.revision == signed.revision + 1:
+            prior_us = min(
+                signed.nominal_us,
+                signed.guard_us,
+                _timestamp(instance.nominal_until),
+                _timestamp(instance.guard_until),
+            )
+            if expires is not None:
+                prior_us = min(prior_us, _timestamp(expires))
+            if (
+                signed.cluster_id != authority.cluster_id
+                or signed.authority_epoch != authority.authority_epoch
+                or signed.worker_id != row.worker_id
+                or signed.worker_identity_id != row.worker_identity_id
+                or signed.instance_id != row.instance_id
+                or signed.generation != row.instance_generation
+                or signed.attempt_id != row.attempt_id
+                or signed.fencing_token != row.fencing_token
+                or signed.candidate_id == row.candidate_id
+                or _timestamp(row.guard_until) != signed.nominal_us
+                or _timestamp(row.proof_before) > prior_us
+                or _timestamp(now) < signed.observed_us
+                or now >= min(row.nominal_until, row.guard_until, row.proof_before)
+            ):
+                raise AttemptLeaseCandidateError("Attempt lease unavailable")
         worker = session.get(Worker, worker_id)
         if worker is not None:
             operation_id = worker_availability.force_stop_operation_locked(
@@ -518,6 +563,8 @@ def stage_attempt_renewal(
             or worker_stop_requested_locked(session, worker_id)
         ):
             raise AttemptLeaseCandidateError("Attempt lease unavailable")
+        if row.revision == signed.revision + 1:
+            return _ref(row)
         nominal = min(
             now + timedelta(seconds=settings.attempt_lease_seconds),
             instance.nominal_until,
@@ -562,7 +609,7 @@ def observe_expired_attempt_candidate(session: Session, *, worker_id: int, attem
     """Time observation only, not authorization to recover or release resources."""
     try:
         _, _, current, slot = attempt._lock_attempt_context(
-            session, worker_id, attempt_id, existing_only=True
+            session, worker_id, attempt_id, existing_only=True, lock_adapter=False
         )
         worker_credentials._lock_worker(session, worker_id)
         _, instance = _worker_and_candidate(session, worker_id)

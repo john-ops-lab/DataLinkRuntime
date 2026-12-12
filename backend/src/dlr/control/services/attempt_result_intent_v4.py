@@ -16,7 +16,6 @@ from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import HTTPException
 from sqlalchemy import BigInteger, literal_column, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -152,6 +151,8 @@ def _body_mac(context: ResultIntentContext, max_body_bytes: int) -> bytes:
 def _snapshot(
     session: Session, context: ResultIntentContext
 ) -> tuple[AttemptLeaseCandidateV4, WorkerLeaseCandidateV4, datetime | None, datetime]:
+    from fastapi import HTTPException
+
     try:
         stop_result = (
             context.action.status == "cancelled"
@@ -169,6 +170,7 @@ def _snapshot(
             action=context.action,
             authority=context.authority,
             _allow_stopped_for_signal=stop_result,
+            lock_adapter=False,
         )
         if stop_result:
             worker = session.get(Worker, context.worker_id)
@@ -207,11 +209,11 @@ def _snapshot(
         raise ResultIntentError("result intent unavailable") from None
 
 
-# Unreserved Attempts share this lock set. The initial
-# full validation owns those row locks through the transaction. Re-read each
-# tuple version at every checkpoint, including changes made by our own flush.
-# ctid distinguishes successive updates sharing one xmin. Neither identity is
-# persisted or compared across transactions.
+# Every Attempt shares this locked subset; reserved Attempts lock additional
+# custody rows before admission. The initial full validation owns those row
+# locks through the transaction. Re-read each tuple version at every checkpoint,
+# including changes made by our own flush. ctid distinguishes successive updates
+# sharing one xmin. Neither identity is persisted or compared across transactions.
 _LOCKED_ROWS = text("""
     SELECT pg_catalog.txid_current(),
            ROW(e.tableoid,e.xmin,e.ctid, a.tableoid,a.xmin,a.ctid,
@@ -238,7 +240,6 @@ _LOCKED_ROWS = text("""
       JOIN public.worker_lease_candidates_v4 i ON i.worker_id = w.id
       JOIN public.attempt_lease_candidates_v4 l ON l.attempt_id = a.id
      WHERE a.id = :attempt AND w.id = :worker AND e.dispatch_backend = 'rabbitmq'
-       AND e.requires_worker_reservation IS FALSE
 """)
 
 
@@ -373,14 +374,13 @@ def stage_result_intent(
     if type(context) is not ResultIntentContext or type(context.authority) is not ProofAuthority:
         raise ResultIntentError("result intent unavailable")
     checks = _IntentChecks(session, context)
-    body_mac = _body_mac(context, max_body_bytes)
-    lease, instance, expires, now = checks.recheck()
     row = session.scalar(
         select(AttemptResultIntentV4)
         .where(AttemptResultIntentV4.attempt_id == context.attempt_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    body_mac = _body_mac(context, max_body_bytes)
     if row is not None:
         if row.finalization_id is not None:
             raise ResultIntentError("result intent unavailable")

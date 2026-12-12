@@ -16,6 +16,7 @@ import pytest
 from dlr.control.schemas.reliable_runtime import V4TaskPayload
 from dlr.worker import (
     agent_v4,
+    attempt_session_v4,
     attempt_supervisor_child_v4,
     attempt_supervisor_v4,
     broker_config_v4,
@@ -105,7 +106,8 @@ def test_file_stage_keeps_frozen_h_fd_and_never_launches_business(tmp_path, monk
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     info = os.fstat(directory)
 
-    def fetch(_channel, _task, _descriptor, fd, _cutoff):
+    def fetch(_channel, _task, _descriptor, fd, _cutoff, builtin_package=False):
+        assert builtin_package is False
         os.write(fd, body)
         if failure == "known":
             raise managed_files_v4.FilePreparationFailed()
@@ -157,15 +159,22 @@ def test_file_stage_keeps_frozen_h_fd_and_never_launches_business(tmp_path, monk
         child.close()
 
 
+@pytest.mark.parametrize("successor_margin", [25.0, 10.0, 8.0])
 @pytest.mark.parametrize("ending", ["decision", "deadline", "stop"])
 def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
-    tmp_path, monkeypatch, ending
+    tmp_path, monkeypatch, caplog, ending, successor_margin
 ):
     """Thread/transport arbitration only; PG verifies successor proof rejection."""
+    short = successor_margin == 8.0
+    exchanges = 2 if short else 3 if successor_margin <= 10.0 else 0
+    io_seconds = 3.5 if short else 5.0
     now = [100.0]
+    deadline = [115.0 if successor_margin <= 10.0 else 125.0]
     renewed, waiting = threading.Event(), threading.Event()
     stop = threading.Event()
+    renewal = threading.RLock()
     lease = SimpleNamespace(
+        renewal_guard=lambda: renewal,
         _lock=threading.Lock(),
         _worker_id=1,
         _base_url="https://control.example",
@@ -179,7 +188,8 @@ def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
         _proof="initial-test-proof",
         _lost=threading.Event(),
         _same_process=lambda: True,
-        _active_deadline=lambda: 110.0,
+        _active_deadline=lambda: deadline[0],
+        _verified_deadline_locked=lambda: deadline[0],
         _require_before=lambda deadline: now[0],
     )
 
@@ -196,11 +206,35 @@ def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
         "capacity": {"cpu": 3, "memory": 2**31, "pids": 512, "tmp": 2**32},
         "agent_reserve": {"cpu": 1, "memory": 2**30, "pids": 256, "tmp": 2**31},
     }
-    released, requests, deadlines = [], [], []
+    released, requests, deadlines, lifecycle = [], [], [], []
     charge = object()
+    calls = []
+
+    def refresh(*, stop, _claim_minimum_remaining):
+        assert not stop.is_set() and successor_margin <= 10.0
+        assert lease._lock.acquire(timeout=0.1), "heartbeat called under the proof lock"
+        try:
+            calls.append("heartbeat")
+            # A narrow qualifying proof can occur on the last allowed renewal.
+            margins = [15.370, 18.5] if short else [18.033, 15.0, 20.166]
+            lease._proof = f"preflight-{len(calls)}-test-proof"
+            deadline[0] = now[0] + margins[len(calls) - 1]
+        finally:
+            lease._lock.release()
+
+    lease.heartbeat = refresh
+
+    def reserve(_limits):
+        lifecycle.append("reserve")
+        if successor_margin <= 10.0:
+            renewer.start()
+            assert waiting.wait(1)
+            assert lease._lock.locked() and not renewed.is_set()
+        return charge
+
     budget = SimpleNamespace(
         snapshot=lambda: snapshot,
-        try_reserve=lambda _: charge,
+        try_reserve=reserve,
         release=released.append,
     )
     config = SimpleNamespace(cgroup_path=tmp_path, **vars(envelope))
@@ -214,19 +248,29 @@ def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
         waiting.set()
         with lease._lock:
             lease._proof = "successor-test-proof"
+            if successor_margin <= 10.0:
+                deadline[0] = now[0] + successor_margin
             renewed.set()
 
     renewer = threading.Thread(target=heartbeat)
+    ensure_margin = claim_preparation_v4._locked_claim_authority
+
+    def checked_margin(*_args, **_kwargs):
+        lifecycle.append("margin")
+        return ensure_margin(*_args, **_kwargs)
 
     def spawn(ticket, deadline, *_args, **_kwargs):
+        lifecycle.append("spawn")
         deadlines.append(deadline)
-        renewer.start()
-        assert waiting.wait(1)
-        renewed.wait(0.05)  # Unprotected old code lets the renewal commit here.
+        if successor_margin > 10.0:
+            renewer.start()
+            assert waiting.wait(1)
+            assert lease._lock.locked() and not renewed.is_set()
         ticket.process = SimpleNamespace(pid=123)
         ticket.thread = SimpleNamespace(is_alive=lambda: True)
 
     def send(_channel, raw, deadline, *_events):
+        now[0] += 0.125
         deadlines.append(deadline)
         requests.append(json.loads(raw[4:]))
 
@@ -242,6 +286,8 @@ def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
 
     def receive(_channel, _size, deadline, events):
         deadlines.append(deadline)
+        if not requests:
+            now[0] += 0.25
         if requests:
             # Models the existing DB contract: a committed successor rejects this proof.
             if requests[0]["instance_proof"] != lease._proof:
@@ -264,15 +310,17 @@ def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
             channel.close()
         return True
 
+    monkeypatch.setattr(claim_preparation_v4, "_locked_claim_authority", checked_margin)
     monkeypatch.setattr(claim_http_v4, "_spawn_until", spawn)
     monkeypatch.setattr(claim_http_v4, "_send_all", send)
     monkeypatch.setattr(claim_http_v4, "_receive", receive)
     monkeypatch.setattr(preparer, "_stop_uncommitted", reap)
+    message_id = str(uuid4())
     result = preparer._prepare_locked(
         lease=lease,
         dispatch={
             "schema_version": 1,
-            "message_id": str(uuid4()),
+            "message_id": message_id,
             "execution_id": 1,
             "dispatch_generation": 1,
             "adapter_id": 1,
@@ -295,11 +343,38 @@ def test_claim_prepare_keeps_copied_proof_current_until_tentative_reply(
     renewer.join(timeout=1)
     assert not renewer.is_alive() and renewed.is_set()
     assert result.state == ("decision" if ending == "decision" else "blocked")
+    assert result.retry_disposition is (ending != "decision")
     assert result.reason == (
         "stale_generation" if ending == "decision" else "claim_preparation_unavailable"
     )
-    assert requests[0]["instance_proof"] == "initial-test-proof"
-    assert set(deadlines) == {105.0} and requests[0]["timeout"] == 5.0
+    failures = [
+        item.getMessage() for item in caplog.records if "Claim preparation unavailable" in item.msg
+    ]
+    if result.state == "blocked":
+        assert len(failures) == 1
+        failure = failures[0]
+        assert (
+            f"worker_id=1 message_id={message_id} execution_id=1 dispatch_generation=1" in failure
+        )
+        assert "test-proof" not in failure
+        if ending == "deadline":
+            assert "phase=claim_response error=TimeoutError" in failure
+            assert "step=response_length" in failure
+            elapsed = int(io_seconds * 1000) + 1000
+            assert f"child_io_elapsed_ms={elapsed} child_io_remaining_ms=-1000" in failure
+            timings = ":".join(["0"] * exchanges) or "None"
+            assert f"heartbeat_calls_ms={timings} spawn_to_ready_ms=250" in failure
+            assert (
+                f"ready_to_request_sent_ms=125 response_length_wait_ms={elapsed - 375}" in failure
+            )
+            assert "child_stage=unknown child_stage_age_ms=None" in failure
+    else:
+        assert not failures
+    expected_proof = f"preflight-{exchanges}-test-proof" if exchanges else "initial-test-proof"
+    assert len(requests) == 1 and requests[0]["instance_proof"] == expected_proof
+    assert len(calls) == exchanges
+    assert lifecycle == ["margin", "reserve", "spawn"]
+    assert set(deadlines) == {100.0 + io_seconds} and requests[0]["timeout"] == io_seconds
     assert released == [charge] and not preparer._poisoned
 
 
@@ -361,6 +436,7 @@ def test_failed_launch_gate_requires_observed_cutoff_before_result_handoff(
     supervisor = SimpleNamespace(prepare_sandbox=lambda: False, request_stop=lambda: None)
     owner = SimpleNamespace(
         _watchdog=SimpleNamespace(start=lambda: None),
+        renew_launch_guard=lambda: True,
         observe=lambda **_: SimpleNamespace(state=state, stop_reason=reason),
     )
     monkeypatch.setattr(
@@ -382,6 +458,172 @@ def test_failed_launch_gate_requires_observed_cutoff_before_result_handoff(
     result = execution_supervision_v4.start_execution(staged, stop=stop)
     assert result is (owner if expected else None)
     assert stop.is_set() is (not expected)
+
+
+def test_short_launch_guard_renews_before_helper_prepare(monkeypatch):
+    staged = object.__new__(claim_preparation_v4.StagedClaim)
+    object.__setattr__(
+        staged,
+        "prepared",
+        SimpleNamespace(
+            managed_files=False,
+            business_credentials=False,
+            json_input=True,
+            dispatch={"language": "python"},
+            attempt=SimpleNamespace(local_deadline=lambda: 1e20),
+            reservation=SimpleNamespace(
+                limits=SimpleNamespace(execution_timeout_seconds=1, stream_max_bytes=1024)
+            ),
+        ),
+    )
+    events = []
+    supervisor = SimpleNamespace(
+        prepare_sandbox=lambda: events.append("prepare") or True,
+        request_stop=lambda: None,
+    )
+    owner = SimpleNamespace(
+        _watchdog=SimpleNamespace(start=lambda: None),
+        renew_launch_guard=lambda: events.append("renew") or True,
+        release_first_sandbox=lambda: events.append("release") or True,
+    )
+    monkeypatch.setattr(
+        attempt_supervisor_v4,
+        "start_sandbox_supervisor",
+        lambda *_a, **_k: (
+            SimpleNamespace(code="supervisor_started"),
+            supervisor,
+            object(),
+        ),
+    )
+    monkeypatch.setattr(
+        execution_supervision_v4,
+        "_OutputCollector",
+        lambda *_, **__: SimpleNamespace(start=lambda: None),
+    )
+    monkeypatch.setattr(execution_supervision_v4, "SupervisedExecution", lambda *_: owner)
+    stop = threading.Event()
+    assert execution_supervision_v4.start_execution(staged, stop=stop) is owner
+    assert events == ["renew", "prepare", "release"]
+    assert not stop.is_set()
+
+
+@pytest.mark.parametrize(
+    ("json_input", "managed_files", "business_credentials", "language"),
+    [
+        (False, False, False, "python"),
+        (True, True, False, "python"),
+        (True, False, True, "python"),
+        (True, False, False, "go"),
+    ],
+)
+def test_launch_guard_renewal_covers_every_helper_path(
+    json_input, managed_files, business_credentials, language
+):
+    renewed = []
+    decisions = iter([True, False])
+    owner = object.__new__(execution_supervision_v4.SupervisedExecution)
+    owner._staged = SimpleNamespace(
+        prepared=SimpleNamespace(
+            json_input=json_input,
+            managed_files=managed_files,
+            business_credentials=business_credentials,
+            dispatch={"language": language},
+            attempt=SimpleNamespace(can_advance_launch_guard=lambda *_: next(decisions)),
+        )
+    )
+    owner._renewal_lock = threading.Lock()
+    owner._stop = threading.Event()
+    owner._force_stopping = threading.Event()
+    owner._execution_deadline = 100.0
+    owner._launch_renewals_left = 2
+    owner._renew_supervisor = lambda _: renewed.append(True) or 100.0
+    assert owner.renew_launch_guard()
+    assert renewed == [True]
+
+
+@pytest.mark.parametrize("json_input", [False, True])
+def test_first_sandbox_release_rechecks_launch_guard(json_input):
+    events = []
+    owner = object.__new__(execution_supervision_v4.SupervisedExecution)
+    owner._staged = SimpleNamespace(
+        prepared=SimpleNamespace(
+            json_input=json_input,
+            managed_files=False,
+            business_credentials=False,
+            dispatch={"language": "python"},
+            attempt=SimpleNamespace(send_with_authority=lambda send: send()),
+        )
+    )
+    owner.renew_launch_guard = lambda: events.append("renew") or True
+    owner._supervisor = SimpleNamespace(
+        release_sandbox=lambda **_: events.append("release") or True
+    )
+    assert owner.release_first_sandbox()
+    assert events == ["renew", "release"]
+
+
+def test_launch_guard_renews_until_full_reserve_or_stops():
+    owner = object.__new__(execution_supervision_v4.SupervisedExecution)
+    decisions = iter([True, False])
+    renewed = []
+    owner._staged = SimpleNamespace(
+        prepared=SimpleNamespace(
+            json_input=True,
+            managed_files=False,
+            business_credentials=False,
+            dispatch={"language": "python"},
+            attempt=SimpleNamespace(can_advance_launch_guard=lambda *_: next(decisions)),
+        )
+    )
+    owner._renewal_lock = threading.Lock()
+    owner._stop = threading.Event()
+    owner._force_stopping = threading.Event()
+    owner._execution_deadline = 100.0
+    owner._launch_renewals_left = 2
+    owner._renew_supervisor = lambda _: renewed.append(True) or 100.0
+    assert owner.renew_launch_guard()
+    assert renewed == [True]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_launch_preparation_and_first_gate_share_two_renewals(cancel):
+    renewed = []
+    attempt = SimpleNamespace(can_advance_launch_guard=lambda *_: True)
+    staged = SimpleNamespace(prepared=SimpleNamespace(attempt=attempt))
+    owner = execution_supervision_v4.SupervisedExecution(
+        staged, None, None, None, threading.Event(), 100.0
+    )
+    owner._renew_supervisor = lambda _: renewed.append(True) or 100.0
+    assert owner.renew_launch_guard()
+    assert len(renewed) == 2
+    if cancel:
+        owner._stop.set()
+    assert owner.renew_launch_guard() is (not cancel)
+    assert len(renewed) == 2
+
+
+@pytest.mark.parametrize(
+    ("remaining", "execution_deadline", "expected"),
+    [(5.0, 1000.0, True), (20.0, 1000.0, False), (5.0, 10.0, False)],
+)
+def test_launch_guard_renews_equal_coupled_deadlines(remaining, execution_deadline, expected):
+    now = 100.0
+    deadline = now + remaining
+    attempt = object.__new__(attempt_session_v4.AttemptLeaseSession)
+    attempt._lock = threading.Lock()
+    attempt._lost = threading.Event()
+    attempt._claims = SimpleNamespace(nominal_us=1, guard_us=1)
+    attempt._proof = "proof"
+    attempt._deadline = deadline
+    attempt._start_confirmed = True
+    attempt._parent = SimpleNamespace(
+        _lock=threading.Lock(),
+        _claims=SimpleNamespace(nominal_us=1, guard_us=1),
+        _active_deadline=lambda: deadline,
+        _require_before=lambda _: now,
+        _same_process=lambda: True,
+    )
+    assert attempt.can_advance_launch_guard(12.0, execution_deadline) is expected
 
 
 def test_worker_requires_prebuilt_anchor_and_retains_unknown_journal(tmp_path, monkeypatch):

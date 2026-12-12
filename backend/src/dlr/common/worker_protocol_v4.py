@@ -13,6 +13,11 @@ INSTANCE_HEARTBEAT_SECONDS = 5
 # bound for signed elapsed-time observations. The deployment must bound
 # relative clock movement across the lease, including PostgreSQL failover.
 V4_LEASE_CLOCK_MARGIN_NS = 5_000_000_000
+# A result stage/finalize request may need to start a cold Control child.
+# Keep the Worker request, Control child preparation, and preload handoff on
+# one budget instead of assuming a five-second cold-start.
+V4_RESULT_REQUEST_SECONDS = 10.0
+V4_RESULT_REQUEST_US = int(V4_RESULT_REQUEST_SECONDS * 1_000_000)
 WORKER_CREDENTIAL_PREFIX = "dlrw4_"
 WORKER_FORCE_STOP_CODE = "worker_force_stop"
 ADAPTER_CLEANUP_CAPABILITY = "adapter_ephemeral_cleanup_v1"

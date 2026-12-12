@@ -156,7 +156,7 @@ def test_only_the_three_verified_i_release_sources_can_start_j(offline, source_s
 
 @pytest.mark.parametrize("with_history", [False, True])
 def test_j_cutover_preserves_prior_receipts_and_moves_the_authority(
-    offline, tmp_path, with_history
+    offline, tmp_path, with_history, monkeypatch, capsys
 ):
     f = offline
     previous = None
@@ -425,9 +425,9 @@ def test_j_cutover_preserves_prior_receipts_and_moves_the_authority(
                 operation_id=str(uuid4()),
                 previous_id=str(takeover.operation_id),
                 source_schema=transition.W3_TAKEOVER_SCHEMA,
-                target_schema=SCHEMA_REVISION,
+                target_schema=transition.W4_SHARED_STORAGE_SCHEMA,
                 source_sha=transition.W3_TAKEOVER_SOURCE_SHA,
-                target_sha="96" * 20,
+                target_sha=transition.W4_SHARED_STORAGE_SOURCE_SHA,
             )
         )
     )
@@ -457,6 +457,147 @@ def test_j_cutover_preserves_prior_receipts_and_moves_the_authority(
             {"role": f.role},
         ).one()
         assert tuple(rights) == (True, False, False, True, False, False)
+        old_receipts = session.execute(
+            text("SELECT * FROM control_image_transitions ORDER BY operation_id")
+        ).all()
+    claim_image = replace(
+        shared_image,
+        authority=replace(shared_image.authority, image_digest="sha256:" + "97" * 32),
+    )
+    claim_body = dict(
+        upgrade,
+        operation_id=str(uuid4()),
+        previous_id=str(shared.operation_id),
+        source_schema=transition.W4_SHARED_STORAGE_SCHEMA,
+        target_schema=transition.W4_CLAIM_SCHEMA,
+        source_sha=transition.W4_SHARED_STORAGE_SOURCE_SHA,
+        target_sha="97" * 20,
+    )
+    path.write_text(json.dumps(dict(claim_body, source_sha="aa" * 20)))
+    with pytest.raises(transition.TransitionUnavailable):
+        transition.read_intent(str(path), shared_image, claim_image, predecessor=shared)
+    path.write_text(json.dumps(claim_body))
+    claim = transition.read_intent(str(path), shared_image, claim_image, predecessor=shared)
+    assert transition._kind(claim) == 12
+    assert maintain(f.factory, "check", claim)["status"] == "source_checked"
+    if with_history:
+        from dlr.control import control_identity_init_v4 as cli
+
+        flags = ["check", "--source", "source", "--target", "target", "--intent", str(path)]
+        declarations = {"source": shared_image, "target": claim_image}
+        for level, item in zip(
+            (
+                "previous",
+                "root",
+                "origin",
+                "ancestor",
+                "initial",
+                "earliest",
+                "first",
+                "oldest",
+                "placement",
+                "foundation",
+                "takeover",
+                "shared-storage",
+            ),
+            reversed(transition._intent_prefix(shared)),
+            strict=True,
+        ):
+            original = dict(
+                f.body,
+                operation_id=str(item.operation_id),
+                previous_id=str(item.previous_id) if item.previous_id else None,
+                source_schema=item.source_schema,
+                target_schema=item.target_schema,
+                source_sha=item.source_sha,
+                target_sha=item.target_sha,
+            )
+            private = tmp_path / f"claim-{level}.json"
+            private.write_text(json.dumps(original))
+            private.chmod(0o600)
+            declarations[level] = item.source
+            flags.extend([f"--{level}-source", level, f"--{level}-intent", str(private)])
+        monkeypatch.setattr(
+            cli, "read_declaration", lambda config: declarations[config.control_identity_file]
+        )
+        monkeypatch.setattr(cli, "create_engine", lambda *_a, **_k: f.engine)
+        assert cli._maintenance_main(flags) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "source_checked"
+    assert maintain(f.factory, "apply", claim)["status"] == "committed_current"
+    assert maintain(f.factory, "apply", claim)["status"] == "committed_current"
+    with f.factory() as session:
+        assert transition.observe(session, shared)["status"] == "committed_superseded"
+        assert (
+            session.execute(
+                text(
+                    "SELECT * FROM control_image_transitions WHERE operation_id <> :id "
+                    "ORDER BY operation_id"
+                ),
+                {"id": claim.operation_id},
+            ).all()
+            == old_receipts
+        )
+        assert session.execute(
+            text(
+                "SELECT cluster_id,authority_epoch,image_digest,schema_revision "
+                "FROM control_cluster_authority"
+            )
+        ).one() == (
+            shared_image.authority.cluster_id,
+            shared_image.authority_epoch,
+            claim_image.authority.image_digest,
+            transition.W4_CLAIM_SCHEMA,
+        )
+        assert session.scalar(text("SELECT count(*) FROM claim_operations_v4")) == 0
+        rights = session.execute(
+            text("""
+            SELECT has_table_privilege(:r, 'claim_operations_v4', 'SELECT'),
+                   has_table_privilege(:r, 'claim_operations_v4', 'INSERT'),
+                   has_table_privilege(:r, 'claim_operations_v4', 'DELETE'),
+                   has_column_privilege(:r, 'claim_operations_v4', 'state', 'UPDATE'),
+                   has_column_privilege(:r, 'claim_operations_v4', 'execution_id', 'UPDATE'),
+                   has_column_privilege(:r, 'claim_operations_v4', 'message_id', 'UPDATE'),
+                   has_table_privilege(:r, 'claim_operations_v4', 'TRUNCATE'),
+                   has_table_privilege(:r, 'claim_operations_v4', 'TRIGGER')
+        """),
+            {"r": f.role},
+        ).one()
+        assert tuple(rights) == (True, True, True, True, False, False, False, False)
+    with pytest.raises(DBAPIError, match="Registered Claim operation authority"):
+        command.downgrade(f.config, transition.W4_SHARED_STORAGE_SCHEMA)
+    assert maintain(f.factory, "observe", claim)["status"] == "committed_current"
+
+
+def test_registered_shared_storage_can_upgrade_without_earlier_image_receipts(offline):
+    f = offline
+    command.upgrade(f.config, transition.W4_SHARED_STORAGE_SCHEMA)
+    with f.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE control_cluster_authority SET schema_revision=:schema"),
+            {"schema": transition.W4_SHARED_STORAGE_SCHEMA},
+        )
+        assert conn.scalar(text("SELECT count(*) FROM control_image_transitions")) == 0
+    f.path.write_text(
+        json.dumps(
+            dict(
+                f.body,
+                source_sha=transition.W4_SHARED_STORAGE_SOURCE_SHA,
+                source_schema=transition.W4_SHARED_STORAGE_SCHEMA,
+                target_sha="ab" * 20,
+                target_schema=transition.W4_CLAIM_SCHEMA,
+            )
+        )
+    )
+    intent = transition.read_intent(str(f.path), f.source, f.target)
+    assert maintain(f.factory, "check", intent)["status"] == "source_checked"
+    assert maintain(f.factory, "apply", intent)["status"] == "committed_current"
+    with f.engine.begin() as conn:
+        assert conn.scalar(text("SELECT count(*) FROM control_image_transitions")) == 1
+        conn.execute(text(f'SET LOCAL ROLE "{f.role}"'))
+        assert conn.scalar(text("SELECT count(*) FROM claim_operations_v4")) == 0
+        conn.execute(text("UPDATE claim_operations_v4 SET state='prepared' WHERE false"))
+        with pytest.raises(DBAPIError, match="permission denied"), conn.begin_nested():
+            conn.execute(text("UPDATE claim_operations_v4 SET execution_id=1 WHERE false"))
 
 
 def test_placement_migration_backfills_a_settled_v3_execution(upgrade_database):  # noqa: F811
