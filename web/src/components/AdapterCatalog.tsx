@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Alert, Button, Checkbox, Dropdown, Empty, Form, Input, Popover, Radio, Select, Tooltip } from "antd";
 import type { InputRef } from "antd";
-import { QuestionCircleOutlined, ReloadOutlined } from "@ant-design/icons";
+import { ExclamationCircleOutlined, QuestionCircleOutlined, ReloadOutlined } from "@ant-design/icons";
 import {
   DrawerForm,
   ProForm,
@@ -25,8 +25,19 @@ import type {
   Worker,
 } from "../types";
 
-type AdapterTypeFilter = "task-manual" | "task-schedule" | "webhook";
-type AdapterStatusFilter = "all" | "running" | "stopped";
+type AdapterMode = "manual" | "schedule" | "event" | "webhook";
+type RuntimeFilter = "all" | "running" | "stopped";
+
+const STATUS_FILTERS = {
+  all: { runtime: "all", eventAttention: false },
+  running: { runtime: "running", eventAttention: false },
+  stopped: { runtime: "stopped", eventAttention: false },
+  eventAttention: { runtime: "all", eventAttention: true },
+  runningEventAttention: { runtime: "running", eventAttention: true },
+  stoppedEventAttention: { runtime: "stopped", eventAttention: true },
+} satisfies Record<string, { runtime: RuntimeFilter; eventAttention: boolean }>;
+
+type AdapterStatusFilter = keyof typeof STATUS_FILTERS;
 
 interface CreateAdapterValues {
   name: string;
@@ -37,7 +48,7 @@ interface CreateAdapterValues {
 
 interface CatalogFilterValues {
   search: string;
-  type: AdapterTypeFilter | "all";
+  mode: AdapterMode | "all";
   status: AdapterStatusFilter;
 }
 
@@ -48,12 +59,7 @@ const DEFAULT_CREATE_ADAPTER_VALUES: CreateAdapterValues = {
   adapterType: "task",
 };
 
-function matchesTypeFilter(adapter: Adapter, filter: AdapterTypeFilter): boolean {
-  if (filter === "webhook") {
-    return adapter.adapter_type === "webhook";
-  }
-  return adapter.adapter_type === "task" && adapter.run_mode === filter.replace("task-", "");
-}
+const DEFAULT_FILTERS: CatalogFilterValues = { search: "", mode: "all", status: "all" };
 
 interface AdapterCatalogProps {
   adapters: Adapter[];
@@ -127,79 +133,38 @@ function catalogRuntimeStatus(adapter: Adapter): {
   return { dot: adapter.runtime_locked ? "running" : "stopped", label, fact: label };
 }
 
-function catalogSubtitle(
+function catalogDetails(
   adapter: Adapter,
   runtimeStatus: ReturnType<typeof catalogRuntimeStatus>,
   versionSeqById: Map<number, number>,
   workersById: Map<number, Worker>,
   translate: (key: string, options?: Record<string, unknown>) => string,
-): { primary: string; attention: string[]; full: string } {
-  // M5.5.9：目录行直接展示 Adapter 类型，便于快速扫描。
-  const typeLabel = adapter.adapter_type === "task"
-    ? `[${translate("types.task")}]`
-    : `[${translate("types.webhook")}]`;
-  if (adapter.adapter_type === "task") {
-    const attention: string[] = [];
-    const mode = translate(`catalog.${adapter.run_mode === "schedule" ? "schedule" : "manual"}`);
-    const status = translate(`catalog.${runtimeStatus.label}`);
-    const workerId = adapter.runtime_worker_id;
-    if (workerId != null) {
-      const worker = workersById.get(workerId);
-      if (worker !== undefined && worker.status !== "online") {
-        attention.push(translate("catalog.workerOffline"));
-      }
-    }
-    const primary = translate("catalog.taskSubtitle", {
-      type: typeLabel,
-      language: LANGUAGE_LABELS[adapter.language],
-      mode,
+  modeSummary?: string,
+): { warning?: string; full: string } {
+  const workerId = adapter.runtime_worker_id;
+  const worker = workerId == null ? undefined : workersById.get(workerId);
+  const warning = worker !== undefined && worker.status !== "online" ? translate("catalog.workerOffline") : undefined;
+  const workerLabel = workerId == null ? translate("catalog.workerNotConfigured")
+    : worker === undefined ? translate("catalog.workerUnknown", { id: workerId })
+      : translate("catalog.workerNamed", { name: worker.name });
+  const language = LANGUAGE_LABELS[adapter.language];
+  const status = translate(`catalog.${runtimeStatus.label}`);
+  let summary = modeSummary;
+  if (summary === undefined && adapter.adapter_type === "task") {
+    summary = translate("catalog.taskSubtitle", {
+      type: `[${translate("types.task")}]`,
+      language,
+      mode: translate(`catalog.${adapter.run_mode === "schedule" ? "schedule" : "manual"}`),
       status,
     });
-    const fullParts = [primary, ...attention];
-    if (workerId == null) {
-      fullParts.push(translate("catalog.workerNotConfigured"));
-    } else {
-      const worker = workersById.get(workerId);
-      fullParts.push(worker === undefined
-        ? translate("catalog.workerUnknown", { id: workerId })
-        : translate("catalog.workerNamed", { name: worker.name }));
-    }
-    if (adapter.description.trim() !== "") {
-      fullParts.push(adapter.description.trim());
-    }
-    return { primary, attention, full: fullParts.join(" · ") };
-  }
-  const attention: string[] = [];
-  const workerId = adapter.runtime_worker_id;
-  if (workerId !== null && workerId !== undefined) {
-    const worker = workersById.get(workerId);
-    if (worker !== undefined && worker.status !== "online") {
-      attention.push(translate("catalog.workerOffline"));
-    }
-  }
-  const revision =
-    adapter.latest_version_id == null
-      ? translate("catalog.notSaved")
+  } else if (summary === undefined) {
+    const revision = adapter.latest_version_id == null ? translate("catalog.notSaved")
       : translate("catalog.saved", { version: versionLabel(adapter.latest_version_id, null, versionSeqById) });
-  const primary = translate("catalog.webhookSubtitle", {
-    type: typeLabel,
-    language: LANGUAGE_LABELS[adapter.language],
-    status: translate(`catalog.${runtimeStatus.label}`),
-    revision,
-  });
-  const fullParts = [primary, ...attention];
-  if (workerId === null || workerId === undefined) {
-    fullParts.push(translate("catalog.workerNotConfigured"));
-  } else {
-    const worker = workersById.get(workerId);
-    fullParts.push(worker === undefined
-      ? translate("catalog.workerUnknown", { id: workerId })
-      : translate("catalog.workerNamed", { name: worker.name }));
+    summary = translate("catalog.webhookSubtitle", {
+      type: `[${translate("types.webhook")}]`, language, status, revision,
+    });
   }
-  if (adapter.description.trim() !== "") {
-    fullParts.push(adapter.description.trim());
-  }
-  return { primary, attention, full: fullParts.join(" · ") };
+  return { warning, full: [summary, warning, workerLabel, adapter.description.trim()].filter(Boolean).join(" · ") };
 }
 
 function relationshipLabel(
@@ -249,16 +214,10 @@ export default function AdapterCatalog({
 }: AdapterCatalogProps) {
   const { t } = useTranslation(["adapter", "common"]);
   const [creating, setCreating] = useState(false);
-  const [runFilter, setRunFilter] = useState("all");
-  const [attentionOnly, setAttentionOnly] = useState(false);
   const createNameRef = useRef<InputRef>(null);
   const [createForm] = ProForm.useForm<CreateAdapterValues>();
   const createMode = Form.useWatch("adapterType", createForm);
-  const [filters, setFilters] = useState<CatalogFilterValues>({
-    search: "",
-    type: "all",
-    status: "all",
-  });
+  const [filters, setFilters] = useState<CatalogFilterValues>(DEFAULT_FILTERS);
   const [submitting, setSubmitting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [batchSelecting, setBatchSelecting] = useState(false);
@@ -331,30 +290,24 @@ export default function AdapterCatalog({
 
   const keyword = filters.search.trim().toLowerCase();
   const inView = adapters.filter((adapter) => !adapter.archived_at);
-  // M5.8-008：类型 / 状态 / 关键词三个筛选条件叠加生效；状态筛选只过滤列表，
-  // 不改变 Adapter 的真实运行状态。
-  const selectedTypeFilter = filters.type;
-  const typeFiltered =
-    selectedTypeFilter === "all"
-      ? inView
-      : inView.filter((adapter) => matchesTypeFilter(adapter, selectedTypeFilter));
-  const statusFiltered =
-    filters.status === "all"
-      ? typeFiltered
-      : typeFiltered.filter((adapter) => catalogRuntimeStatus(adapter).dot === filters.status);
-  const searched = keyword === ""
-    ? statusFiltered
-    : statusFiltered.filter((adapter) =>
-        [adapter.name, adapter.description].some((value) => value.toLowerCase().includes(keyword)),
-      );
   const eventFiltersReady = !eventLoading && !eventError;
-  const visible = searched.filter(adapter => {
+  const { runtime, eventAttention } = STATUS_FILTERS[filters.status];
+  const eventFiltersPending = !eventFiltersReady && (filters.mode !== "all" || eventAttention);
+  const hasFilters = filters.search !== "" || filters.mode !== "all" || filters.status !== "all";
+  const catalog = inView.map(adapter => {
     const sub = eventSubscriptions?.get(adapter.id);
-    const mode = sub || adapter.id === eventIntentAdapterId ? "event" : adapter.adapter_type === "webhook" ? "webhook" : adapter.run_mode;
-    return (!eventFiltersReady || runFilter === "all" || runFilter === mode)
-      && (!eventFiltersReady || !attentionOnly || (sub !== undefined && eventNeedsAttention(sub)));
+    const mode: AdapterMode = sub || adapter.id === eventIntentAdapterId
+      ? "event" : adapter.adapter_type === "webhook" ? "webhook" : adapter.run_mode;
+    return { adapter, sub, mode, runtimeStatus: catalogRuntimeStatus(adapter) };
   });
-  const batchEligible = visible.filter(adapter => adapterAccessLevel(adapter, accountPrincipal) !== "read"
+  const visible = eventFiltersPending ? [] : catalog.filter(({ adapter, sub, mode, runtimeStatus }) =>
+    (filters.mode === "all" || filters.mode === mode)
+    && (runtime === "all" || runtime === runtimeStatus.dot)
+    && (!eventAttention || (sub !== undefined && eventNeedsAttention(sub)))
+    && (keyword === "" || [adapter.name, adapter.description].some(value => value.toLowerCase().includes(keyword))),
+  );
+
+  const batchEligible = visible.map(({ adapter }) => adapter).filter(adapter => adapterAccessLevel(adapter, accountPrincipal) !== "read"
     && !!adapter.batch_token && !(adapter.id === eventIntentAdapterId && !eventSubscriptions?.has(adapter.id)));
   const batchEligibleKey = batchEligible.map(adapter => adapter.id).join(",");
   const batchSelected = batchEligible.filter(adapter => batchSelection.includes(adapter.id));
@@ -390,17 +343,16 @@ export default function AdapterCatalog({
     if (!onBatchPrepare || busy || batchBusy || batchSelected.length === 0 || batchSelected.length > ADAPTER_BATCH_LIMIT) return;
     void onBatchPrepare(action, batchSelected.map(adapter => ({ adapter_id: adapter.id, expected_token: adapter.batch_token! })));
   }
-  const typeFilterOptions: Array<{ value: AdapterTypeFilter | "all"; label: string }> = [
-    { value: "all", label: t("catalog.filterTypeAll") },
-    { value: "task-manual", label: t("catalog.taskManual") },
-    { value: "task-schedule", label: t("catalog.taskSchedule") },
-    { value: "webhook", label: t("catalog.webhook") },
-  ];
-  const statusFilterOptions: Array<{ value: AdapterStatusFilter; label: string }> = [
-    { value: "all", label: t("catalog.filterStatusAll") },
-    { value: "running", label: t("catalog.running") },
-    { value: "stopped", label: t("catalog.stopped") },
-  ];
+  const modeFilterOptions = (["all", "manual", "schedule", "event", "webhook"] as const)
+    .filter(mode => mode !== "event" || eventSubscriptions !== undefined)
+    .map(value => ({ value, label: t(`ux.filter.${value}`, { ns: "subscription" }) }));
+  const statusFilterOptions = (Object.keys(STATUS_FILTERS) as AdapterStatusFilter[])
+    .filter(value => !STATUS_FILTERS[value].eventAttention || eventSubscriptions !== undefined)
+    .map(value => ({
+      value,
+      label: t(`catalog.statusFilter.${value}`),
+      disabled: STATUS_FILTERS[value].eventAttention && !eventFiltersReady,
+    }));
 
   return (
     <aside className="catalog" data-testid="adapter-catalog">
@@ -470,18 +422,18 @@ export default function AdapterCatalog({
             value={filters.search}
             onChange={(event) => setFilters((current) => ({ ...current, search: event.target.value }))}
           />
-          <Select<AdapterTypeFilter | "all">
+          <Select<AdapterMode | "all">
             size="small"
-            className="catalog-filter-type"
-            data-testid="adapter-type-filter"
-            aria-label={t("catalog.filterTypeAria")}
-            value={filters.type}
-            options={typeFilterOptions}
-            onChange={(value) => setFilters((current) => ({ ...current, type: value }))}
+            data-testid="adapter-mode-filter"
+            aria-label={t("ux.filterMode", { ns: "subscription" })}
+            value={filters.mode}
+            disabled={!eventFiltersReady}
+            options={modeFilterOptions}
+            onChange={(mode) => setFilters((current) => ({ ...current, mode }))}
           />
           <Select<AdapterStatusFilter>
             size="small"
-            className="catalog-filter-status"
+            popupMatchSelectWidth={184}
             data-testid="adapter-status-filter"
             aria-label={t("catalog.filterStatusAria")}
             value={filters.status}
@@ -489,28 +441,24 @@ export default function AdapterCatalog({
             onChange={(value) => setFilters((current) => ({ ...current, status: value }))}
           />
         </div>
-        <span className="catalog-summary" data-testid="adapter-catalog-summary">
-          {eventSubscriptions && !eventFiltersReady && (attentionOnly || runFilter !== "all")
-            ? t("ux.loading", { ns: "subscription" }) : t("catalog.summary", { count: visible.length })}
-        </span>
-        {eventSubscriptions && <div className="catalog-event-filters">
-          <Select size="small" aria-label={t("ux.filterMode", { ns: "subscription" })} value={runFilter}
-            disabled={!eventFiltersReady} options={["all", "manual", "schedule", "event", "webhook"].map(value => ({
-              value, label: t(`ux.filter.${value}`, { ns: "subscription" }),
-            }))} onChange={setRunFilter} />
-          <Checkbox checked={attentionOnly} disabled={!eventFiltersReady} onChange={event => setAttentionOnly(event.target.checked)}>
-            {t("ux.attentionOnly", { ns: "subscription" })}
-          </Checkbox>
-        </div>}
+        <div className="catalog-meta">
+          <span className="catalog-summary" data-testid="adapter-catalog-summary" role="status">
+            {eventFiltersPending
+              ? eventError ? t("catalog.resultsUnavailable") : t("ux.loading", { ns: "subscription" })
+              : t("catalog.summary", { count: visible.length })}
+          </span>
+          {hasFilters && <Button size="small" type="link" onClick={() => setFilters(DEFAULT_FILTERS)}>
+            {t("catalog.clearFilters")}
+          </Button>}
+          {onBatchPrepare && <Button size="small" type="link" className="catalog-batch-toggle"
+            data-testid="batch-select-toggle" disabled={busy || batchBusy}
+            onClick={() => { setBatchSelecting(!batchSelecting); setBatchSelection([]); setBatchLimitReached(false); }}>
+            {t(batchSelecting ? "batch.exitSelection" : "batch.select")}
+          </Button>}
+        </div>
         {eventError && <Alert type="warning" showIcon message={t("ux.statusUnavailable", { ns: "subscription" })} />}
-        {onBatchPrepare && <div className="catalog-batch" data-testid="catalog-batch">
-          <div className="catalog-batch-links">
-            <Button size="small" type="text" data-testid="batch-select-toggle" disabled={busy || batchBusy}
-              onClick={() => { setBatchSelecting(!batchSelecting); setBatchSelection([]); setBatchLimitReached(false); }}>
-              {t(batchSelecting ? "batch.exitSelection" : "batch.select")}
-            </Button>
-            {hasBatchOperation && <Button size="small" type="link" onClick={onShowBatchOperation}>{t("batch.viewResult")}</Button>}
-          </div>
+        {onBatchPrepare && (batchSelecting || hasBatchOperation) && <div className="catalog-batch" data-testid="catalog-batch">
+          {hasBatchOperation && <Button size="small" type="link" onClick={onShowBatchOperation}>{t("batch.viewResult")}</Button>}
           {batchSelecting && <>
             <div className="catalog-batch-selection">
               <Checkbox aria-label={t("batch.selectVisible")} checked={batchEligible.length > 0 && batchSelected.length === batchEligible.length}
@@ -532,15 +480,14 @@ export default function AdapterCatalog({
       </div>
 
       <div className="catalog-list" data-testid="adapter-catalog-list">
-        {visible.length === 0 ? (
+        {eventFiltersPending ? null : visible.length === 0 ? (
           <Empty
             className="catalog-empty"
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={inView.length === 0 ? t("catalog.empty") : t("catalog.noMatch")}
           />
         ) : (
-          visible.map((adapter) => {
-            const runtimeStatusKey = catalogRuntimeStatus(adapter);
+          visible.map(({ adapter, sub: eventSub, mode, runtimeStatus: runtimeStatusKey }) => {
             const accessLevel = adapterAccessLevel(adapter, accountPrincipal);
             const runtimeStatus = {
               ...runtimeStatusKey,
@@ -551,34 +498,37 @@ export default function AdapterCatalog({
               type: t(`types.${adapter.adapter_type}`),
               status: runtimeStatus.label,
             });
-            const ordinarySubtitle = catalogSubtitle(
-              adapter,
-              runtimeStatusKey,
-              versionSeqById,
-              workersById,
-              (key, options) => t(key, options),
+            const eventStatus = eventSub && eventStatusKey(eventSub);
+            const eventAlert = eventSub !== undefined && eventNeedsAttention(eventSub);
+            const eventStatusText = eventStatus
+              ? eventAlert && ["receiving", "reconnecting", "starting"].includes(eventStatus)
+                ? t("catalog.eventError")
+                : t(`ux.status.${eventStatus}`, { ns: "subscription" })
+              : null;
+            const modeUnknown = eventSubscriptions !== undefined && !eventFiltersReady && mode === "manual";
+            const modeLabel = modeUnknown ? t("ux.statusUnknown", { ns: "subscription" })
+              : t(`ux.filter.${mode}`, { ns: "subscription" });
+            const status = eventStatusText ?? (mode === "event" ? t("ux.notConfigured", { ns: "subscription" }) : runtimeStatus.label);
+            const modeSummary = mode === "event" || modeUnknown
+              ? `${LANGUAGE_LABELS[adapter.language]} · ${modeLabel} · ${status}` : undefined;
+            const { warning, full: details } = catalogDetails(
+              adapter, runtimeStatusKey, versionSeqById, workersById,
+              (key, options) => t(key, options), modeSummary,
             );
-            const eventSub = eventSubscriptions?.get(adapter.id);
-            const eventPhrase = eventSub ? `${t("ux.mode", { ns: "subscription" })} · ${t(`ux.status.${eventStatusKey(eventSub)}`, { ns: "subscription" })}`
-              : adapter.id === eventIntentAdapterId ? `${t("ux.mode", { ns: "subscription" })} · ${t("ux.notConfigured", { ns: "subscription" })}`
-              : eventSubscriptions && !eventFiltersReady && adapter.adapter_type === "task" && adapter.run_mode === "manual" ? t("ux.statusUnknown", { ns: "subscription" }) : null;
-            const subtitle = eventPhrase ? {
-              primary: eventPhrase, attention: ordinarySubtitle.attention,
-              full: [eventPhrase, ...ordinarySubtitle.attention,
-                adapter.runtime_worker_id == null ? t("catalog.workerNotConfigured")
-                  : t("catalog.workerNamed", { name: workersById.get(adapter.runtime_worker_id)?.name ?? `#${adapter.runtime_worker_id}` }),
-                adapter.description].filter(Boolean).join(" · "),
-            } : ordinarySubtitle;
+            const statusLabel = eventAlert || !warning ? status : warning;
+            const compactStatus = statusLabel === eventStatusText &&
+              (eventStatus === "capacityPaused" || eventStatus === "connectionProblem" || eventStatus === "needsAttention")
+              ? t(`catalog.eventStatus.${eventStatus}`) : statusLabel;
             const relationship = relationshipLabel(adapter, accountPrincipal, (key, options) =>
               t(key, options),
             );
             const ownerLabel = adapter.owner_user_id == null
               ? t("access.systemOwner")
               : adapter.owner_username ?? t("access.ownerUnknown");
-            const accessibleRuntimeFact = statusDescription;
+            const accessibleDetails = modeSummary === undefined ? details.replace(runtimeStatus.fact, statusDescription) : details;
             const ariaLabel = adapter.access_level !== undefined || accountPrincipal !== undefined
-              ? `${adapter.name}，${relationship}，${ownerLabel}，${subtitle.full.replace(runtimeStatus.fact, accessibleRuntimeFact)}`
-              : `${adapter.name}，${subtitle.full.replace(runtimeStatus.fact, accessibleRuntimeFact)}`;
+              ? `${adapter.name}，${relationship}，${ownerLabel}，${accessibleDetails}`
+              : `${adapter.name}，${accessibleDetails}`;
             return (
               <div key={adapter.id} className="catalog-row">
                 {batchSelecting && onBatchPrepare && <Checkbox className="catalog-batch-checkbox"
@@ -593,28 +543,27 @@ export default function AdapterCatalog({
                   data-testid="adapter-item"
                   className={adapter.id === selectedId ? "catalog-item selected" : "catalog-item"}
                   disabled={busy}
-                  title={`${adapter.name}${adapter.description ? ` — ${adapter.description}` : ""}\n${subtitle.full}`}
+                  title={[adapter.name, relationship, ownerLabel, details].join(" · ")}
                   aria-label={ariaLabel}
                   onClick={() => onSelect(adapter)}
                 >
-                  <span className="catalog-item-name">
-                    <span
-                      className={`catalog-status-dot catalog-status-${runtimeStatus.dot}`}
-                      title={statusDescription}
-                    />
-                    {adapter.name}
-                  </span>
-                  <span className="catalog-item-access" data-testid="adapter-access">
-                    {relationship}
-                    {adapter.owner_user_id == null && relationship !== t("access.systemAdmin") && (
-                      <> · {ownerLabel}</>
+                  <span className="catalog-item-heading">
+                    <span className="catalog-item-name">{adapter.name}</span>
+                    {(accessLevel === "edit" || accessLevel === "read") && (
+                      <span className="catalog-item-access" data-testid="adapter-access" title={relationship}>
+                        {t(accessLevel === "read" ? "catalog.readOnly" : "catalog.sharedEdit")}
+                      </span>
                     )}
                   </span>
-                  <span className="catalog-item-sub" title={subtitle.full}>
-                    <span>{subtitle.primary}</span>
-                    {subtitle.attention.map((item) => (
-                      <span className="catalog-item-attention" key={item}> · {item}</span>
-                    ))}
+                  <span className="catalog-item-sub">
+                    <span className="catalog-item-mode">{LANGUAGE_LABELS[adapter.language]} · {modeLabel}</span>
+                    <span className={eventAlert || warning ? "catalog-item-status catalog-item-attention" : "catalog-item-status"}
+                      title={statusLabel}>
+                      {eventAlert || warning ? <ExclamationCircleOutlined /> : (
+                        <span className={`catalog-status-dot catalog-status-${runtimeStatus.dot}`} />
+                      )}
+                      <span>{compactStatus}</span>
+                    </span>
                   </span>
                 </button>
                 {/* M5.5.9：三点菜单按“复制/导出/保存为模板/设置”排列；点击菜单按钮不触发行选择，

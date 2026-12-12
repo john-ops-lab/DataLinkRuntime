@@ -165,6 +165,12 @@ async function installRoutes(page: Page, scenario: Scenario, locale: Locale): Pr
     const url = new URL(request.url());
     const path = url.pathname;
 
+    if (path === "/api/event-subscriptions" && method === "GET") {
+      return fulfillJson(route, { items: [], total: 0, next_before_id: null });
+    }
+    if (path === "/api/event-subscriptions/capabilities" && method === "GET") {
+      return fulfillJson(route, { enabled: true, available_sources: ["kafka"] });
+    }
     if (path === "/api/locale" && method === "GET") {
       await fulfillJson(route, { locale });
       return;
@@ -369,14 +375,14 @@ async function inspectCatalog(page: Page, locale: Locale) {
   await page.getByTestId("adapter-search").fill("Long Label");
   await expect(page.getByTestId("adapter-item")).toHaveCount(1);
   await page.getByTestId("adapter-search").fill("");
-  await page.getByTestId("adapter-type-filter").click();
+  await page.getByTestId("adapter-mode-filter").click();
   await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option")
-    .filter({ hasText: locale === "zh-CN" ? "任务型（手动）" : "Task (manual)" })
+    .filter({ hasText: locale === "zh-CN" ? "手动运行" : "Manual" })
     .click();
   await expect(page.getByTestId("adapter-item")).toHaveCount(1);
   await page.getByTestId("adapter-status-filter").click();
   await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option")
-    .filter({ hasText: locale === "zh-CN" ? "已停止" : "Stopped" })
+    .filter({ hasText: locale === "zh-CN" ? /^已停止$/ : /^Stopped$/ })
     .click();
   await expect(page.getByTestId("adapter-item")).toHaveCount(1);
   await page.getByTestId("adapter-search").focus();

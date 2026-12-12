@@ -309,7 +309,6 @@
     "unbind": "Disconnect source",
     "unbindHint": "Before switching modes, stop receiving, settle existing work, then explicitly disconnect the source in advanced settings.",
     "filterMode": "Filter running mode",
-    "attentionOnly": "Needs attention only",
     "statusUnavailable": "Event status could not be loaded. Refresh before relying on event filters.",
     "filter": {
       "all": "All modes",

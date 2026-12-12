@@ -235,9 +235,9 @@ it("labels owned and shared relationships and hides cloning for read-only shares
     />,
   );
 
-  expect(screen.getByText("我的")).toBeTruthy();
-  expect(screen.getByText("共享 · 可编辑")).toBeTruthy();
-  expect(screen.getByText("共享 · 只读")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^mine.*我的/ })).toBeTruthy();
+  expect(screen.getByText("共享")).toBeTruthy();
+  expect(screen.getByText("只读")).toBeTruthy();
 
   fireEvent.click(screen.getAllByTestId("adapter-item-menu")[2]);
   const menu = await screen.findByRole("menu");
@@ -256,7 +256,7 @@ it("keeps the Scheme A catalog structure without the permanent overview", async 
 
   const toolbar = screen.getByRole("toolbar", { name: "适配器工具栏" });
   const searchInput = screen.getByTestId("adapter-search");
-  const typeSelect = screen.getByTestId("adapter-type-filter");
+  const typeSelect = screen.getByTestId("adapter-mode-filter");
   const statusSelect = screen.getByTestId("adapter-status-filter");
   const actions = screen.getByTestId("adapter-catalog-actions");
   expect(toolbar.contains(searchInput)).toBe(true);
@@ -270,7 +270,7 @@ it("keeps the Scheme A catalog structure without the permanent overview", async 
   expect(screen.getByTestId("adapter-catalog-summary").textContent).toContain("1");
 
   fireEvent.click(within(actions).getByTestId("adapter-catalog-help"));
-  expect(screen.getByText("搜索名称或描述；类型和状态筛选可以叠加使用。")).toBeTruthy();
+  expect(screen.getByText("搜索名称或描述，运行方式和状态可叠加筛选。事件异常包括处理受阻、正在修复、来源错误和额度不足。")).toBeTruthy();
 
   const list = screen.getByTestId("adapter-catalog-list");
   expect(list.parentElement).toBe(screen.getByTestId("adapter-catalog"));
@@ -317,30 +317,29 @@ it("keeps the existing create request and drawer state", async () => {
   await waitFor(() => expect(screen.queryByTestId("new-adapter-name")).toBeNull());
 });
 
-it("lays out [搜索][类型][状态] as one continuous row (M5.8-008)", () => {
+it("puts search before the mode and status filters", () => {
   renderCatalog([makeAdapter(1, "alpha")]);
 
   const control = document.querySelector(".catalog-search-control");
   expect(control).not.toBeNull();
-  const typeSelect = screen.getByTestId("adapter-type-filter");
+  const typeSelect = screen.getByTestId("adapter-mode-filter");
   const statusSelect = screen.getByTestId("adapter-status-filter");
   const searchInput = screen.getByTestId("adapter-search");
   expect(control?.contains(typeSelect)).toBe(true);
   expect(control?.contains(statusSelect)).toBe(true);
   expect(control?.contains(searchInput)).toBe(true);
-  // DOM 顺序：搜索在最左，类型和状态作为紧凑筛选项跟随其后。
   expect(
     searchInput.compareDocumentPosition(typeSelect) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
   expect(
     typeSelect.compareDocumentPosition(statusSelect) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
-  // 默认显示全部类型 / 全部状态。
-  expect(typeSelect.textContent).toContain("全部类型");
+  // 默认显示全部方式 / 全部状态。
+  expect(typeSelect.textContent).toContain("全部方式");
   expect(statusSelect.textContent).toContain("全部状态");
 });
 
-it("stacks type, status and keyword filters (M5.8-008)", async () => {
+it("combines mode, status and keyword filters", async () => {
   const adapters = [
     makeAdapter(1, "manual-sync", { description: "sync source" }),
     makeAdapter(2, "scheduled-sync", { run_mode: "schedule" }),
@@ -350,8 +349,8 @@ it("stacks type, status and keyword filters (M5.8-008)", async () => {
   renderCatalog(adapters);
   expect(screen.getAllByTestId("adapter-item")).toHaveLength(4);
 
-  // 类型筛选：只保留任务型（手动）。
-  await chooseOption("adapter-type-filter", "任务型（手动）");
+  // 方式筛选仅保留手动运行。
+  await chooseOption("adapter-mode-filter", "手动运行");
   expect(visibleNames()).toEqual(["manual-sync", "manual-live"]);
 
   // 状态筛选叠加：运行中只剩 manual-live。
@@ -372,7 +371,7 @@ it("stacks type, status and keyword filters (M5.8-008)", async () => {
   expect(visibleNames()).toEqual(["manual-sync", "manual-live"]);
 
   // 已停止状态：只过滤列表，三个停止的适配器都保留在结果中。
-  await chooseOption("adapter-type-filter", "全部类型");
+  await chooseOption("adapter-mode-filter", "全部方式");
   await chooseOption("adapter-status-filter", "已停止");
   expect(visibleNames()).toEqual(["manual-sync", "scheduled-sync", "incoming-sync"]);
   // 状态筛选不改变真实运行状态：运行中的适配器仍显示运行态圆点。

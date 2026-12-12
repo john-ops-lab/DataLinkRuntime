@@ -32,6 +32,10 @@
 | 将任务分配到多台机器 | [固定远程 Worker](docs/zh-CN/remote-worker-wave1a.md) · [Worker 池与容量预留](docs/zh-CN/worker-pool-routing.md) |
 | 升级已有环境 | [先核对 v0.9.0 迁移路径](docs/zh-CN/releases/v0.9.0.md) |
 
+## v0.9.1 有什么变化
+
+适配器目录将搜索、运行方式和状态放在同一区域。选「事件异常」可查看来源连接、处理受阻、修复中和额度不足的适配器。每行右侧显示当前状态。见 [#254](https://github.com/john-ops-lab/DataLinkRuntime/issues/254)。
+
 ## v0.9.0 有什么变化
 
 任务可以固定在能访问目标系统的主机上，也可以交给一组符合条件的 Worker。需要减少控制节点停机影响时，可部署两个 Control，共享执行状态，并按独立的基础设施指南配置故障接管。
@@ -54,7 +58,7 @@
 ### 1. 获取源码并生成配置
 
 ```bash
-git clone --depth 1 --branch v0.9.0 https://github.com/john-ops-lab/DataLinkRuntime.git
+git clone --depth 1 --branch v0.9.1 https://github.com/john-ops-lab/DataLinkRuntime.git
 cd DataLinkRuntime
 python3 - <<'PY'
 import os
