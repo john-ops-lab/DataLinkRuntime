@@ -309,7 +309,6 @@
     "unbind": "解除来源绑定",
     "unbindHint": "切换运行方式前，请停止接收并处理完旧事件，再在高级设置中明确解除来源绑定。",
     "filterMode": "运行方式筛选",
-    "attentionOnly": "只看需要处理",
     "statusUnavailable": "事件状态加载失败，请刷新；当前无法确认事件筛选结果。",
     "filter": {
       "all": "全部方式",

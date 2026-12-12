@@ -32,6 +32,10 @@ For example, to sync a cloud inventory into a CMDB, start with one host record a
 | Run across machines | [Fixed remote Workers](docs/en/remote-fixed-worker.md) · [Worker pools and reservations](docs/en/worker-pool-routing.md) |
 | Upgrade a deployment | [Choose the v0.9.0 migration path](docs/en/releases/v0.9.0.md) |
 
+## What's new in v0.9.1
+
+The adapter catalog groups search, run mode, and status. Choose **Event issues** to find source errors, blocked processing, repairs, and capacity pauses. Each row shows the current status on the right. See [#254](https://github.com/john-ops-lab/DataLinkRuntime/issues/254).
+
 ## What's new in v0.9.0
 
 Pin an adapter to a machine with access to its destination, or let a pool select a qualified Worker. To reduce the impact of a Control outage, two Control instances can share execution state and take over work with separately configured infrastructure.
@@ -54,7 +58,7 @@ Use an empty database and a new Compose project. Install Git, Python 3, Bash, cu
 ### 1. Download the source and generate a configuration
 
 ```bash
-git clone --depth 1 --branch v0.9.0 https://github.com/john-ops-lab/DataLinkRuntime.git
+git clone --depth 1 --branch v0.9.1 https://github.com/john-ops-lab/DataLinkRuntime.git
 cd DataLinkRuntime
 python3 - <<'PY'
 import os

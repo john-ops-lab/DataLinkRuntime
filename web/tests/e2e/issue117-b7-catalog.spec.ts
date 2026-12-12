@@ -15,6 +15,8 @@ const evidenceRoot = resolve(
 );
 const screenshotDir = resolve(evidenceRoot, "browser");
 
+const eventAdapterName = "Event consumer with a long adapter name for testing truncation";
+
 const initialAdapters = [
   {
     id: 1,
@@ -88,6 +90,18 @@ const initialAdapters = [
     updated_at: "2026-01-01T00:00:00Z",
     access_level: "admin",
   },
+  {
+    id: 6,
+    name: eventAdapterName,
+    description: "event fixture",
+    language: "python",
+    adapter_type: "task",
+    run_mode: "manual",
+    owner_user_id: 42,
+    runtime_worker_id: 1,
+    runtime_locked: true,
+    access_level: "read",
+  },
 ];
 
 interface CatalogRecord {
@@ -158,31 +172,31 @@ function labels(locale: Locale) {
         catalog: "适配器",
         toolbar: "适配器工具栏",
         search: "搜索适配器",
-        type: "适配器类型筛选",
+        type: "运行方式筛选",
         status: "适配器状态筛选",
-        taskManual: "任务型（手动）",
-        filterTypeAll: "全部类型",
+        taskManual: "手动运行",
+        filterTypeAll: "全部方式",
         filterStatusAll: "全部状态",
         running: "运行中",
         refresh: "刷新适配器列表",
         help: "适配器目录帮助",
-        helpText: "搜索名称或描述；类型和状态筛选可以叠加使用。",
-        create: "创建",
+        helpText: "搜索名称或描述，运行方式和状态可叠加筛选。事件异常包括处理受阻、正在修复、来源错误和额度不足。",
+        create: "创建适配器",
       }
     : {
         catalog: "Adapters",
         toolbar: "Adapter toolbar",
         search: "Search Adapters",
-        type: "Adapter type filter",
+        type: "Filter running mode",
         status: "Adapter status filter",
-        taskManual: "Task (manual)",
-        filterTypeAll: "All types",
+        taskManual: "Manual",
+        filterTypeAll: "All modes",
         filterStatusAll: "All statuses",
         running: "Running",
         refresh: "Refresh Adapter list",
         help: "Adapter catalog help",
-        helpText: "Search by name or description; type and status filters can be combined.",
-        create: "Create",
+        helpText: "Search by name or description and combine mode and status filters. Event issues include blocked processing, repair, source errors, and capacity limits.",
+        create: "Createadapter",
       };
 }
 
@@ -215,6 +229,16 @@ async function installFixture(page: Page, locale: Locale): Promise<{
       nonGetPaths.push(`${method} ${path}`);
     }
 
+    if (path === "/api/event-subscriptions" && method === "GET") {
+      return fulfillJson(route, {
+        items: [{ adapter_id: 6, desired_state: "enabled", connection_state: "blocked", delivery_state: "idle" }],
+        total: 1,
+        next_before_id: null,
+      });
+    }
+    if (path === "/api/event-subscriptions/capabilities" && method === "GET") {
+      return fulfillJson(route, { enabled: true, available_sources: ["kafka"] });
+    }
     if (path === "/api/locale" && method === "GET") {
       await fulfillJson(route, { locale });
       return;
@@ -263,6 +287,18 @@ async function installFixture(page: Page, locale: Locale): Promise<{
       adapters.push(created);
       await fulfillJson(route, created, 201);
       return;
+    }
+    if (path === "/api/adapters/5" && method === "GET") {
+      return fulfillJson(route, adapters.find(adapter => adapter.id === 5));
+    }
+    if (path === "/api/adapters/5/input-config" && method === "GET") {
+      return fulfillJson(route, { adapter_id: 5, revision: 0, input_source: "manual", artifact_ids: [] });
+    }
+    if (path === "/api/adapters/5/schedule" && method === "GET") {
+      return fulfillJson(route, { adapter_id: 5, enabled: false, cron: "", timezone: "UTC", input: null });
+    }
+    if (path === "/api/system/managed-input-capability" && method === "GET") {
+      return fulfillJson(route, { managed_files_enabled: false, ready: false });
     }
     if (/^\/api\/adapters\/\d+\/versions$/.test(path) && method === "GET") {
       await fulfillJson(route, []);
@@ -327,6 +363,7 @@ async function runCase(page: Page, locale: Locale, width: number): Promise<void>
   });
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
+  await page.addInitScript(value => localStorage.setItem("dlr-login-locale", value), locale);
   await page.goto("/");
   await login(page, locale);
 
@@ -340,7 +377,7 @@ async function runCase(page: Page, locale: Locale, width: number): Promise<void>
   await expect(search).toBeVisible();
   await expect(typeFilter).toBeVisible();
   await expect(statusFilter).toBeVisible();
-  await expect(page.getByTestId("adapter-type-filter")).toContainText(text.filterTypeAll);
+  await expect(page.getByTestId("adapter-mode-filter")).toContainText(text.filterTypeAll);
   await expect(page.getByTestId("adapter-status-filter")).toContainText(text.filterStatusAll);
   const createEntry = page.getByTestId("show-create-form");
   await expect(createEntry).toBeVisible();
@@ -356,7 +393,7 @@ async function runCase(page: Page, locale: Locale, width: number): Promise<void>
   await expect(page.getByTestId("adapter-item")).toHaveCount(1);
   const searchCount = await page.getByTestId("adapter-item").count();
   await search.fill("");
-  await selectOption(page, "adapter-type-filter", text.taskManual);
+  await selectOption(page, "adapter-mode-filter", text.taskManual);
   await expect(page.getByTestId("adapter-item")).toHaveCount(2);
   const typeCount = await page.getByTestId("adapter-item").count();
   await selectOption(page, "adapter-status-filter", text.running);
@@ -407,6 +444,24 @@ async function runCase(page: Page, locale: Locale, width: number): Promise<void>
   const screenshotName = `catalog-${locale}-${width}.png`;
   mkdirSync(screenshotDir, { recursive: true });
   await page.screenshot({ path: resolve(screenshotDir, screenshotName), fullPage: true });
+
+  await page.getByRole("button", { name: locale === "zh-CN" ? "清除筛选" : "Clear filters" }).click();
+  await page.getByTestId("adapter-status-filter").click();
+  await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden)")
+    .getByText(locale === "zh-CN" ? "事件异常" : "Event issues", { exact: true }).click();
+  await expect(visibleItems).toHaveCount(1);
+  await expect(visibleItems.first()).toContainText(eventAdapterName);
+  await expect(visibleItems.first().locator(".catalog-item-status"))
+    .toHaveText(locale === "zh-CN" ? "连接异常" : "Connection error");
+  await expect(visibleItems.first().getByTestId("adapter-access")).toBeVisible();
+  expect(await visibleItems.first().locator(".catalog-item-status > span:last-child").evaluate(
+    label => label.scrollWidth <= label.clientWidth,
+  )).toBe(true);
+  await closeSelectDropdowns(page);
+  await page.getByTestId("adapter-catalog").screenshot({
+    animations: "disabled",
+    path: resolve(screenshotDir, `events-${locale}-${width}.png`),
+  });
 
   await createEntry.click();
   await expect(page.getByTestId("new-adapter-name")).toBeVisible();

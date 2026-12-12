@@ -45,13 +45,39 @@ it("keeps stopping reception available when a catalog refresh failed", () => {
     onChanged={vi.fn()} onDraftStateChange={vi.fn()} />);
   expect((screen.getByTestId("header-event-toggle") as HTMLButtonElement).disabled).toBe(false);
 });
-it("filters current problems inside the original adapter catalog", () => {
-  render(<AdapterCatalog adapters={[adapter, { ...adapter, id: 42, name: "历史已处理" }]} selectedId={null} busy={false}
+it("combines event issues with runtime state, and keeps bound adapters out of manual mode", () => {
+  const active = { ...adapter, running_execution_id: 12 };
+  const historical = { ...adapter, id: 42, name: "历史已处理" };
+  const limited = { ...adapter, id: 43, name: "额度限制" };
+  const manual = { ...adapter, id: 44, name: "普通任务" };
+  render(<AdapterCatalog adapters={[active, historical, limited, manual]} selectedId={null} busy={false}
     onSelect={vi.fn()} onCreate={vi.fn()} versionSeqById={new Map()} workers={[]} onOpenSettings={vi.fn()}
-    onClone={vi.fn()} onRefresh={vi.fn()} eventSubscriptions={new Map([[41, sub({ delivery_state: "blocked" })], [42, sub({ adapter_id: 42, last_error_code: "old_error" })]])} />);
-  fireEvent.click(screen.getByRole("checkbox", { name: "只看需要处理" }));
-  expect(screen.getAllByTestId("adapter-item")).toHaveLength(1);
+    onClone={vi.fn()} onRefresh={vi.fn()} eventSubscriptions={new Map([
+      [41, sub({ desired_state: "enabled", connection_state: "reconnecting", last_error_code: "source_error" })],
+      [42, sub({ adapter_id: 42, last_error_code: "old_error" })],
+      [43, sub({ adapter_id: 43, desired_state: "enabled", connection_state: "listening", capacity_paused: true })],
+    ])} />);
+
+  function choose(testId: string, label: string) {
+    fireEvent.mouseDown(screen.getByTestId(testId).querySelector(".ant-select-selector")!);
+    const dropdown = document.querySelector(".ant-select-dropdown:not(.ant-select-dropdown-hidden)")!;
+    const choice = Array.from(dropdown.querySelectorAll(".ant-select-item-option")).find(option => option.textContent === label);
+    fireEvent.click(choice!);
+  }
+
+  choose("adapter-mode-filter", "手动运行");
+  expect(screen.getByTestId("adapter-item").textContent).toContain("普通任务");
+  fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+  choose("adapter-status-filter", "事件异常");
+  expect(screen.getAllByTestId("adapter-item")).toHaveLength(2);
+  const eventRow = screen.getByRole("button", { name: /订单同步.*事件触发.*事件来源出错/ });
+  expect(eventRow.getAttribute("aria-label")).not.toContain("手动运行");
+  expect(eventRow.getAttribute("title")).not.toContain("手动运行");
+  expect(screen.getByText("额度不足")).toBeTruthy();
+  choose("adapter-status-filter", "运行中 · 事件异常");
   expect(screen.getByTestId("adapter-item").textContent).toContain("订单同步");
+  fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+  expect(screen.getAllByTestId("adapter-item")).toHaveLength(4);
 });
 it("resolves old detail bookmarks only after authorized subscription and adapter reads", async () => {
   vi.spyOn(api, "getSubscription").mockRejectedValue(new Error("forbidden"));
@@ -67,7 +93,14 @@ it("does not label an unknown binding as manual when the initial event catalog f
   render(<AdapterCatalog adapters={[adapter]} selectedId={null} busy={false}
     onSelect={vi.fn()} onCreate={vi.fn()} versionSeqById={new Map()} workers={[]} onOpenSettings={vi.fn()}
     onClone={vi.fn()} onRefresh={vi.fn()} eventSubscriptions={new Map()} eventError="temporarily unavailable" />);
-  expect(screen.getByTestId("adapter-item").textContent).toContain("运行方式待确认");
-  expect((screen.getByRole("checkbox", { name: "只看需要处理" }) as HTMLInputElement).disabled).toBe(true);
+  const item = screen.getByTestId("adapter-item");
+  expect(item.textContent).toContain("运行方式待确认");
+  expect(item.getAttribute("aria-label")).not.toContain("手动运行");
+  expect(item.getAttribute("title")).not.toContain("手动运行");
+  expect((screen.getByRole("combobox", { name: "运行方式筛选" }) as HTMLInputElement).disabled).toBe(true);
+  fireEvent.mouseDown(screen.getByTestId("adapter-status-filter").querySelector(".ant-select-selector")!);
+  const dropdown = document.querySelector(".ant-select-dropdown:not(.ant-select-dropdown-hidden)")!;
+  const choice = Array.from(dropdown.querySelectorAll(".ant-select-item-option")).find(option => option.textContent === "事件异常");
+  expect(choice?.classList.contains("ant-select-item-option-disabled")).toBe(true);
   expect(screen.getByRole("alert")).toBeTruthy();
 });

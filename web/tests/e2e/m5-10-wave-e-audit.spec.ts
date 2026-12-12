@@ -335,6 +335,12 @@ async function installRoutes(page: Page, persona: Persona, locale: Locale) {
     const url = new URL(request.url());
     const path = url.pathname;
 
+    if (path === "/api/event-subscriptions" && method === "GET") {
+      return fulfillJson(route, { items: [], total: 0, next_before_id: null });
+    }
+    if (path === "/api/event-subscriptions/capabilities" && method === "GET") {
+      return fulfillJson(route, { enabled: true, available_sources: ["kafka"] });
+    }
     if (path === "/api/locale" && method === "GET") return fulfillJson(route, { locale });
     if (path === "/api/locale" && method === "PUT") return fulfillJson(route, { locale: request.postDataJSON()?.locale ?? locale });
     if (path === "/api/health" && method === "GET") return fulfillJson(route, { status: "ok", database: true });
@@ -564,7 +570,7 @@ async function auditShellCatalogAndKeyboard(page: Page, locale: Locale, expected
   await page.getByTestId("adapter-search").fill("Long Label");
   await expect(page.getByTestId("adapter-item")).toHaveCount(expectedSearchMatches);
   await page.getByTestId("adapter-search").fill("");
-  await page.getByTestId("adapter-type-filter").click();
+  await page.getByTestId("adapter-mode-filter").click();
   await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option").first().press("Escape");
   await page.getByTestId("adapter-search").focus();
   const focusedLabels: string[] = [];
@@ -573,7 +579,7 @@ async function auditShellCatalogAndKeyboard(page: Page, locale: Locale, expected
     focusedLabels.push(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.getAttribute("data-testid") ?? ""));
   }
   expect(focusedLabels.some((label) => label.includes("更多操作") || label.includes("More actions"))).toBe(true);
-  await page.getByTestId("adapter-type-filter").focus();
+  await page.getByTestId("adapter-mode-filter").focus();
   await page.keyboard.press("Enter");
   await expect(page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden)")).toBeVisible();
   await page.keyboard.press("Escape");

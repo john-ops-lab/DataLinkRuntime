@@ -327,46 +327,42 @@ body {
   padding: 0 12px 8px;
 }
 
-.catalog-search-input {
-  flex: 1 1 auto;
-  min-width: 0;
+.catalog-search-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px;
 }
 
-.catalog-search-control {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
+.catalog-search-input {
+  grid-column: 1 / -1;
   min-width: 0;
 }
 
 .catalog-search-control .ant-select {
-  flex: 1 1 calc(50% - 3px);
-  width: 0;
+  width: 100%;
   min-width: 0;
 }
 
-.catalog-search-control .ant-select-selector {
-  min-width: 0;
-}
-
-.catalog-search-control .catalog-filter-type {
-  flex-basis: calc(50% - 3px);
-}
-
-.catalog-search-control .catalog-filter-status {
-  flex-basis: calc(50% - 3px);
+.catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 28px;
+  margin-top: 4px;
 }
 
 .catalog-summary {
-  display: block;
-  margin-top: 4px;
   color: var(--dlr-text-weak);
-  font-size: 0.72rem;
-  line-height: 1.35;
-  text-align: right;
-  white-space: nowrap;
+  font-size: 0.75rem;
+}
+
+.catalog-meta .ant-btn {
+  padding-inline: 4px;
+  font-size: 0.75rem;
+}
+
+.catalog-batch-toggle {
+  margin-left: auto;
 }
 
 /* M5.10 Wave C：QueryFilter 在 Catalog 窄栏内按字段堆叠，避免长中文/英文把
@@ -520,25 +516,35 @@ body {
   opacity: 0.6;
 }
 
-.catalog-item-name {
-  display: block;
-  font-size: 0.85rem;
-  line-height: 1.4;
-  color: var(--dlr-text);
+.catalog-item-heading,
+.catalog-item-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.catalog-item-name,
+.catalog-item-mode,
+.catalog-item-status > span:last-child {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.catalog-item-name {
+  color: var(--dlr-text);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
 .catalog-item-access {
-  display: block;
-  margin-top: 1px;
-  color: #0958d9;
-  font-size: 0.7rem;
-  line-height: 1.3;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--dlr-border);
+  color: var(--dlr-text-weak);
+  font-size: 0.68rem;
 }
 
 .catalog-item.selected .catalog-item-name {
@@ -547,14 +553,28 @@ body {
 }
 
 .catalog-item-sub {
-  display: block;
-  margin-top: 1px;
+  margin-top: 3px;
   font-size: 0.72rem;
   line-height: 1.4;
   color: var(--dlr-text-weak);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.catalog-item-status {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 62%;
+  margin-left: auto;
+}
+
+.catalog-item-status > :first-child {
+  flex-shrink: 0;
+}
+
+.catalog-item-status .catalog-status-dot {
+  margin-right: 0;
 }
 
 .catalog-item-attention {
