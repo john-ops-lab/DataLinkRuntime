@@ -49,3 +49,14 @@
 #### Scenario: 当前 Adapter 的绑定与历史执行不同
 - **WHEN** 升级时 Adapter 已改绑，或历史 Execution 缺少原固定目标
 - **THEN** 有事实的快照标记 legacy 并保留原目标；缺失目标保持未分类，未证实的环境保持 unknown
+
+### Requirement: 每个有效派发代只选择一个目标
+Control SHALL 将一个有效派发代发往一个 Worker 的固定队列。fixed 模式沿用固定目标直接派发。reserved 模式按冻结规则、当前授权、实际能力、有效实例、调度状态和容量选址。固定路由只等待原身份，Pool 可以在原规则内重新选址。派发消息 MUST 不携带代码、输入或凭据原文。每个 Adapter 在整个集群仍只使用 Slot 0。
+
+#### Scenario: 满载后加入兼容节点
+- **WHEN** Pool 的原任务仍在等待，新增成员满足原规则、环境及授权
+- **THEN** 可在原路由约束内选择新成员，保留输入、版本、资源和凭据引用。单纯等待不生成 Attempt，不消耗执行重试。
+
+#### Scenario: 原派发代的消息迟到
+- **WHEN** 已改选目标或同一消息重复投递
+- **THEN** 旧代可在核对身份与代次后按服务端裁决返回 ACK_NOOP。授予新 Attempt 前须复核当前派发代、Worker 身份与 Slot。v4 还须核对当前实例，reserved 模式还须复核预留。重复投递不能创建第二个有效活动 Attempt。
