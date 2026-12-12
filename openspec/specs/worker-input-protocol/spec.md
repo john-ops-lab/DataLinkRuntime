@@ -2,7 +2,7 @@
 
 ## Purpose
 
-定义 Worker v1/v2 兼容、Execution 文件下载授权、三语言 Context 和可恢复 Workspace 清理合同，使文件运行在崩溃、断网和重试下仍安全收敛。
+定义单机 v3 与远程 v4 的协议边界、Execution 文件下载授权、Context 和可恢复 Workspace 清理合同。早期固定节点的能力限制只适用于相应阶段。
 
 ## Requirements
 
@@ -81,34 +81,42 @@ W1-H SHALL 在launch交接前保留同一封印内核对象的有限opaque dupli
 - **THEN** 只在原B/C资格内观察已存在的净化结果或清理，不重建/补提交业务结果，不往journal补存secret，不扩大无stopped或取消失权的恢复窗口
 
 ### Requirement: Worker 注册显式协商协议版本
-Worker 注册 SHALL 携带 `protocol_version`；缺失或显式 JSON `null` 按 v1 兼容，支持 Claim/Cleanup Token 与持久清理日志的 Worker 使用 v2。TaskPayload 中非空版本 MUST 是整数 `1` 或 `2`，不得把 bool、float 或数字字符串强制转换为协议版本。Control MUST 保存并在调度判断中使用该版本。
+Control SHALL 按独立的注册入口和已登记身份验证版本。未启用远程模式的单机沿用 v3。v4 使用专用入口和协议 4 的稳定身份。启用 v4 后，只有单槽模式 A 可为尚未迁移的旧身份显式打开一次最长七天的 v3 共享认证窗口。Pool 和双 Control 不使用该窗口。传入的版本 MUST 严格核对整数类型和预期值。
 
 #### Scenario: 旧 Worker 注册
 - **WHEN** Worker 注册未携带 protocol_version
-- **THEN** Control 将其视为 v1，并只允许领取符合最低协议的 none/json Execution
+- **THEN** v3 注册入口拒绝请求，不隐式授予 v1 的领取权限
 
 #### Scenario: v1 领取文件 Execution
 - **WHEN** v1 Worker 尝试领取 managed_files Execution
-- **THEN** Control 返回 `worker_protocol_incompatible` 且 Execution 保持可由合格 v2 Worker 领取
+- **THEN** 拒绝旧协议，保留原责任，只有具备文件能力和当前授权的目标才可领取
 
 #### Scenario: 非整数协议版本
 - **WHEN** TaskPayload 携带 bool、float、数字字符串或未知整数协议版本
-- **THEN** Worker 在 journal、Workspace、依赖准备和 Adapter 进程副作用前返回 `worker_protocol_payload_invalid`
+- **THEN** 拒绝无效载荷，不据此建立 Attempt journal、下载输入或启动业务。若 Claim 提交结果未知，保留原意图
 
-### Requirement: v2 Claim 签发分权 Token
-v2 Worker 原子 claim 时 SHALL 获得至少 256-bit CSPRNG 的 Claim Token 和独立 Cleanup Token；Control 只保存各自单向哈希并使用 constant-time comparison。两类 Token MUST 不可互换。
+#### Scenario: 旧身份已迁移或窗口已关闭
+- **WHEN** 旧客户端携带共享凭据尝试访问已迁移身份，或在迁移窗口过期后尝试 Claim
+- **THEN** 拒绝新授权，原历史责任保留。旧窗口不得重新打开。
+
+#### Scenario: 非法派发版本
+- **WHEN** 派发消息的 schema_version 缺失、类型错误或值不为 1
+- **THEN** 拒绝将其解释为有效的 schema 1 消息，不据此创建新 Attempt。
+
+### Requirement: Attempt Claim 签发分权 Token
+合法的 v3 和 v4 Claim SHALL 签发两份独立的 256-bit 随机凭据，分别用于执行和清理。两者 MUST 不可互换。Attempt 按摘要核验，v4 还要验证节点、实例、派发代、相应证明、原 Attempt 和 fence。启用预留后，Claim 与预留确认在同一事务提交。0097 的共享 Claim operation 仅以密文保存恢复所需的敏感材料，读回须重新核验当前授权和原截止。
 
 #### Scenario: Progress 使用 Cleanup Token
 - **WHEN** Worker 对 progress/result/download 携带 Cleanup Token
-- **THEN** Control 返回 `execution_claim_token_invalid`
+- **THEN** Control 拒绝执行授权，不改变业务状态
 
 #### Scenario: 清理回执使用 Claim Token
 - **WHEN** Worker 对 cleanup receipt 携带 Claim Token
-- **THEN** Control 返回 `execution_cleanup_token_invalid`
+- **THEN** Control 拒绝清理授权，不修改清理责任
 
 #### Scenario: v1 兼容 Execution
 - **WHEN** v1 Worker 领取 none/json Execution
-- **THEN** Control 不生成 Token，并在终态记录 `deferred/workspace_cleanup_legacy_unverified`
+- **THEN** Control 不再受理 v1 Claim，既有历史记录保持可读
 
 ### Requirement: Worker 下载由 Execution、Lease 与 Claim Token 联合授权
 内部 Artifact 下载 SHALL 校验 Worker 拥有该 running Execution、Claim Token 有效、Artifact 位于活动 Lease、Artifact 可读且元数据与内容一致；下载 API MUST 不接受浏览器或普通管理员会话替代 Worker 授权。
@@ -121,12 +129,20 @@ v2 Worker 原子 claim 时 SHALL 获得至少 256-bit CSPRNG 的 Claim Token 和
 - **WHEN** 请求尝试把 Token 放在 URL/query 而非指定 Header
 - **THEN** Control 不接受该凭据，且访问日志不出现 Token
 
+#### Scenario: 同一文件由另一 Control 提供
+- **WHEN** v4 Worker 在 A 领取任务后向 B 请求文件
+- **THEN** B 须核验当前实例、Attempt 及其证明、文件归属和原下载限额。只返回匹配冻结大小与摘要的内容。过期实例、同 Pool 的其他节点、换通道后超出原次数或原截止的请求均被拒绝。
+
 ### Requirement: TaskPayload 不暴露存储路径
 managed_files TaskPayload SHALL 只包含 Execution 文件项的 ID、ordinal、受控 mount name、展示元数据、大小和 SHA-256，以及 Execution 固化的清理超时；MUST 不包含 Control 宿主路径、storage key 或 ArtifactStore 根路径。受控 mount name SHALL 由 ordinal 与白名单扩展名生成，未知或非法扩展名退化为无扩展名安全名称。
 
 #### Scenario: 领取文件任务
-- **WHEN** v2 Worker claim managed_files Execution
+- **WHEN** 具备文件能力的 Worker 领取 managed_files Execution
 - **THEN** 每个文件具有稳定 ordinal 与平台生成的 `input-<ordinal>.<controlled-extension>` 或安全无扩展名 mount name，原始文件名仅为元数据且不参与目录选择
+
+#### Scenario: v4 描述符与冻结文件不一致
+- **WHEN** 文件来源、顺序、大小、摘要或受控名称校验失败
+- **THEN** 拒绝载荷，不启动业务。服务端提交状态未知时保留原责任，不能按 Claim 前等待提前确认消息。
 
 ### Requirement: Worker 在启动 Adapter 前完整准备输入
 Worker SHALL 在受控 Execution Workspace 内下载全部 Lease 文件，逐项复核 size 与 SHA-256，写入不含敏感路径的 manifest，并将文件设为 `0444`、输入目录设为 `0555` 作为 best-effort 防误写；任一失败 MUST 不启动 Adapter 子进程。
@@ -144,7 +160,7 @@ Worker SHALL 在受控 Execution Workspace 内下载全部 Lease 文件，逐项
 - **THEN** 只描述为同 OS 用户下的防误写措施，不宣称强安全只读边界
 
 ### Requirement: Workspace 创建前持久化私有清理日志
-v2 Worker MUST 在创建 Workspace、下载文件或启动 Adapter 前，把 execution ID、受控计划路径和原始 Cleanup Token 原子写入 Workspace 外的私有 journal；目录权限为 `0700`、文件为 `0600`，写入使用同目录临时文件、fsync 与原子 rename。
+Worker MUST 在创建 Workspace、下载文件或启动 Adapter 前，把 execution ID、受控计划路径和原始 Cleanup Token 原子写入 Workspace 外的私有 journal；目录权限为 `0700`、文件为 `0600`，写入使用同目录临时文件、fsync 与原子 rename。
 
 #### Scenario: Journal 持久化失败
 - **WHEN** Worker 无法安全持久化清理日志
@@ -152,11 +168,11 @@ v2 Worker MUST 在创建 Workspace、下载文件或启动 Adapter 前，把 exe
 
 #### Scenario: Journal 内容审查
 - **WHEN** 安全测试读取 journal schema
-- **THEN** 只存在 cleanup 所需 execution/path/token，不包含 Claim Token、用户文件名、JSON input、业务 Secret 或 Adapter 输出
+- **THEN** v4 清理记录包含归属核对所需的 Worker 身份、原实例及代次、Execution、Attempt、fence、受控路径和 Cleanup Token，不含 Claim Token、用户文件名、输入、业务凭据或输出
 
 #### Scenario: 创建 Workspace 后立即崩溃
 - **WHEN** journal 已持久化且 Worker 在 Workspace mkdir 后、完整下载 manifest 写入前崩溃
-- **THEN** Workspace 已具有最小归属 marker/manifest，重启扫描可由 journal、受控名称与最小归属事实证明并安全清理，不留下无法收敛的空目录
+- **THEN** 依私有记录和受控归属标记核对对象。无法证明旧工作停止、对象归属或删除资格时保留现场与待核对责任
 
 ### Requirement: 同步 Workspace 清理具有硬预算
 所有业务终态 SHALL 尝试删除整个 Execution Workspace；单次尝试与总阶段分别受 TaskPayload 快照限制，总预算包含全部尝试、退避和本地确认。达到预算后 MUST 立即以 `deferred` 上报，不得无限阻塞结果。
@@ -170,30 +186,30 @@ v2 Worker MUST 在创建 Workspace、下载文件或启动 Adapter 前，把 exe
 - **THEN** Result 仍为 succeeded，并附 `workspace_cleanup_status=deferred`、`workspace_cleanup_error_code=workspace_cleanup_failed`
 
 ### Requirement: Cleanup Receipt 独立且幂等
-Worker SHALL 通过 canonical `/api/workers/executions/{execution_id}/workspace-cleanup`、仅接受 Cleanup Token 的独立端点上报 Workspace 清理；端点只允许业务终态的 `deferred→completed` 与 `completed→completed`，MUST 不修改业务状态、output、业务 error、ended_at 或触发重跑。若保留旧路径兼容别名，文档与 Worker client MUST 只使用 canonical 路径。
+v3 Worker SHALL 通过 `/api/workers/executions/{execution_id}/workspace-cleanup` 使用独立 Cleanup Token 上报清理。v4 SHALL 通过独立清理意图、提交和提交后观察核验当前授权、原 Attempt 与 Cleanup Token。清理须满足对应的终态条件，允许 deferred 转为 completed 及 completed 幂等读回。旧 Attempt 的清理 MUST 不覆盖新 Attempt 摘要、改写业务结果或触发重跑。
 
 #### Scenario: 非法 v2 payload
-- **WHEN** v2 TaskPayload 缺少 Token、超时不变量、受控 mount name 或其他必需字段
-- **THEN** Worker 在创建 journal、Workspace或 Adapter 进程前拒绝 payload并返回稳定协议错误
+- **WHEN** 收到已不支持的 v2 载荷，或 v4 缺少身份、Token、预算或所需的文件字段
+- **THEN** 拒绝载荷，不据此创建执行目录或启动 Adapter
 
 #### Scenario: v2 代码与依赖字段
-- **WHEN** v2 TaskPayload 的 `language` 或 `code` 为空白，或 `requirements` 缺失/不是字符串
-- **THEN** Worker 在任何本地副作用前返回 `worker_protocol_payload_invalid`；`requirements=""` 表示无外部依赖并保持合法
+- **WHEN** 旧客户端提交 v2 载荷，或受支持的任务缺少必需的代码与依赖字段
+- **THEN** 拒绝不受支持的协议或不完整载荷。合法任务仍可用空字符串表示无外部依赖
 
 #### Scenario: Result 响应丢失但 Workspace 已删除
 - **WHEN** Worker 重启后 journal 显示 Workspace 不存在且先前 Result 响应未知
-- **THEN** Worker 幂等提交 completed receipt，Control 对 completed→completed 返回成功后 Worker 才删除 journal
+- **THEN** v4 须以当前授权核对原结果、事前检查点、实际停止和删除证据，按原归属结清后才退役本地记录。路径缺失本身不能证明清理成功
 
 #### Scenario: 非法清理状态转换
 - **WHEN** Worker 对非终态 Execution 或不允许的状态提交 cleanup completed
-- **THEN** Control 返回 `workspace_cleanup_transition_invalid` 且业务事实不变
+- **THEN** 按对应协议拒绝不合法的转换，业务事实保持。v4 的旧 Attempt 独立结算须按原 Attempt 判定终态
 
 ### Requirement: Worker 重启与周期扫描安全治理孤儿 Workspace
 Worker 启动和运行期间 SHALL 扫描 journal 与受控 Workspace；只有同时匹配受控名称、归属标记和 manifest 的 Execution 目录可删除，MUST 不按宽泛年龄/路径删除版本依赖缓存或未知目录。
 
 #### Scenario: Worker 崩溃后恢复
 - **WHEN** Worker 在下载、执行或清理阶段崩溃后重启
-- **THEN** 它从 Workspace 外 journal 恢复清理，删除遗留副本并幂等回执
+- **THEN** 按原协议和本地记录恢复清理。v4 只有在当前恢复授权、历史归属及物理停止可证时才可处置，证据不足时保留未结责任
 
 #### Scenario: 未知相似目录
 - **WHEN** runtime root 中存在名称类似但缺少合法标记或 manifest 的目录
@@ -215,8 +231,48 @@ Python `context.input_files`、JavaScript `context.inputFiles`、Java `context.i
 - **THEN** `handle(context, input)` 继续接收原始 JSON，文件集合为空且不使用包装对象
 
 ### Requirement: Token、路径与文件内容不得进入日志
-Claim Token MUST 不落盘、不持久化数据库原文、不进入 URL、普通/审计日志、Execution 历史或浏览器；Cleanup Token 只可存在 Worker 私有 journal，不得进入其他日志。错误与审计 SHALL 使用稳定 code 和非敏感 ID。
+Claim 和 Cleanup 凭据 MUST 不进入 URL、普通日志、审计、浏览器或可见执行历史。v4 Worker 的私有 journal 只允许保存清理所需的 Cleanup Token，不写入 Claim Token 或签名证明。Control 的共享恢复记录须按 Claim operation 的加密和访问约束保存。诊断 SHALL 使用稳定错误码和必要的非敏感标识。
 
 #### Scenario: 故障注入日志扫描
 - **WHEN** 测试注入下载 401、Result 超时、清理失败和 Worker 崩溃
 - **THEN** Control/Worker/Web 日志、审计和 API 响应均不包含原始 Token、storage key、宿主路径或用户文件内容
+
+### Requirement: v4 Claim 协商接收预算并约束版本
+v4 Worker SHALL 在 Claim 前按经核验的本地 envelope 保留接收、解析和准备所需的资源，并与 Control 协商此次接收预算。Control MUST 在 Claim 事务内验证实际响应及双方资源边界，只有满足预算且身份、实例、租约和现有 Claim 条件仍有效时才能提交 Attempt。所有可能处理该 Worker Claim 的 Control MUST 强制执行相同预算版本；不支持或混合版本状态未知时不得启用新 consumer，也不得回退到无预算 Claim。
+
+#### Scenario: 混合 Control
+- **WHEN** 接收入口中存在不强制同一预算合同的Control，或其版本状态未知
+- **THEN** 禁止新consumer，不因单次响应带版本头而允许无预算Claim
+
+### Requirement: Claim 前容量等待保留原责任
+预算不足或无法证明安全处理时，系统 SHALL 保留原 Execution、Admission、Outbox 和消息责任并进入可解释等待；只有数据库回滚确定后才能报告 Claim 前等待。MUST 不提交新 Attempt/Slot、不增加 `attempt_count`、不消耗执行重试、不提前 ACK 或无限热重投。原本合法的大代码、输入、配置和凭据仍可读取，不通过新增未经兼容验证的统一内容大小上限静默截断或丢弃。线格式字节数、`Content-Length` 或单次内存观测 MUST 不单独作为解析内存上界。
+
+#### Scenario: 预算不足前置等待
+- **WHEN** Worker本地无法保留接收预算，或Control在提交前确认实际响应超出已协商能力
+- **THEN** 不提交新Attempt或增加重试计数，原责任保持可见并有界等待；容量恢复后可按原路由继续
+
+#### Scenario: Wave 2 已有 held 预留
+- **WHEN** 已有held选址的Claim因接收预算不足而等待
+- **THEN** 保留原业务责任并按既有held TTL、generation、placement次数和领取期限收敛，不重置期限或重复扣账
+
+### Requirement: Claim 响应受控且未知结果可恢复
+成功响应的业务响应体 SHALL 使用事务内检查的同一编码字节；若提交后签发的 Attempt 证明通过专用 Header 交付，其固定格式及头部、网络、解析和存活副本预算 MUST 在提交前纳入协商。Control 的读取、解密和编码及 Worker 的网络、解析、准备进程都须受实际可验证的资源约束并在工作真实结束前持有预算。Claim Token、证明和敏感响应 MUST 不写普通文件或日志。
+
+#### Scenario: 提交结果或响应未知
+- **WHEN** Claim可能已提交，但Worker未收到完整响应、解析进程退出或journal结果未知
+- **THEN** 不报告确定的Claim前等待、不伪造准备失败或提前确认消息；保留未知责任并按原租约、fence和物理对账恢复
+
+#### Scenario: 大而复杂的合法内容
+- **WHEN** 合法响应包含大字段、嵌套及多字节或转义数据
+- **THEN** 按实际预算和可验证内存边界接收或等待；不凭估算、压缩列大小或固定倍率宣称完整上界
+
+### Requirement: Attempt 续租具有独立提交证明
+v4 Claim 和每次 Attempt 续租 SHALL 形成绑定 Attempt、fence、实例、候选版本及期限的持久候选，并仅在分离的后续事务及时观察到该候选提交且当前实例证明有效后签发独立证明。Attempt 执行操作 MUST 同时核验此证明、当前实例证明、Claim Token 和保守有效期限；实例证明不得单独证明 Attempt 续租及时提交。证明缺失、陈旧或未知时保留责任并停止旧业务，不恢复过期 Attempt；接管仍须遵守原 fence、宽限和物理对账。
+
+#### Scenario: Attempt 续租提交跨期
+- **WHEN** 首次或连续 Attempt 续租候选在原 Attempt 有效期限之后才提交，或结果不明
+- **THEN** 不签发该候选的及时证明，旧证明不能恢复或续活该 Attempt；保留未知责任并阻止不安全的接管
+
+#### Scenario: 初始 Claim 已提交但证明未知
+- **WHEN** Claim 已提交而初始 Attempt 证明无法及时签发或交付
+- **THEN** Worker 不开始准备或业务执行，不把结果当成 Claim 前等待，按已有租约与物理对账恢复

@@ -54,7 +54,7 @@ RabbitMQ/RocketMQ SHALL 各使用一个本地串行 shard，沿用失败屏障�
 - **THEN** 恢复后继续处理原责任，来源重投命中原记录，不创建第二条处理责任
 
 ### Requirement: 待处理转执行具有原子责任交接
-每条可派发责任 SHALL 在同一事务中完成 Execution、Admission、Outbox 与事件关联并退出 pending 占用。失败或重启 MUST 保留原责任；重复调度不得创建多条同一 Delivery 的 Execution。新缓冲 MUST 不绕过既有执行容量限制。
+每条可派发责任 SHALL 在同一事务中完成 Execution、Admission、已计费的 Outbox 派发意图与事件关联并退出 pending 占用。失败或重启 MUST 保留原责任；重复调度不得创建多条同一 Delivery 的 Execution。新缓冲 MUST 不绕过既有执行容量限制。
 
 #### Scenario: 执行入口暂不可用
 - **WHEN** RabbitMQ readiness 或 Execution Admission 拒绝新派发
@@ -63,6 +63,10 @@ RabbitMQ/RocketMQ SHALL 各使用一个本地串行 shard，沿用失败屏障�
 #### Scenario: 执行创建事务中断
 - **WHEN** Execution 写入后而统一 commit 前失败
 - **THEN** Execution、Outbox、计数与关联全部回滚，恢复后至多成功交接一次
+
+#### Scenario: 两个 Control 竞争派发同一 Delivery
+- **WHEN** 两节点同时尝试交接，目标 Pool 暂时没有可用容量
+- **THEN** 至多一份 Execution、Admission 和 Outbox 关联提交。尚未选址的意图保留原快照和计费，不发布无目标消息，不创建 Attempt。
 
 ### Requirement: 稳定身份与首次输入不受重投元数据影响
 源去重 SHALL 使用订阅、source epoch 和源事件 ID，内容冲突只比较稳定源内容。重投 MUST 保留首次 Envelope、接收时间和版本；已接管去重不得依赖新的 Admission 或 RabbitMQ 可用性。HTTP SHALL 使用调用方稳定 ID 和原始正文哈希；HTTP 未接管冲突仅明确拒绝当前请求，不新增永久来源屏障。旧来源身份、稳定内容哈希和冲突屏障 MUST 保持。
@@ -83,14 +87,14 @@ RabbitMQ/RocketMQ SHALL 各使用一个本地串行 shard，沿用失败屏障�
 - **THEN** 保留失败事实和处置入口，未按来源合同补处理或显式处置前相关顺序屏障保持阻塞，平台不无限新建执行
 
 ### Requirement: 人工重处理创建可追踪新责任
-replay SHALL 仅为来源合同仍允许执行的责任创建保留原事件与原执行关系的新 Delivery/Execution，按请求 ID 幂等并经过容量检查。已专用放弃，或已成功确认且批次已闭合的 K8s completed MUST 拒绝任何新的原/repair/current-config 补处理；旧请求只可幂等读回原责任。重新全量对账 SHALL 使用新完整批次，不重开旧清理资格或预留。尚未确认完成的失败链和普通对象/WATCH历史补处理仍按原合同处理。默认使用原输入、Revision、Worker 和凭据引用；更换为当前配置 MUST 显式选择且只在停用、无其他未完责任时允许。显式 repair 下可在后续 pending 保留时仅指定修复 Revision，仍须满足受限修复合同。
+replay SHALL 仅为来源合同仍允许执行的责任创建保留原事件与原执行关系的新 Delivery/Execution，按请求 ID 幂等并经过容量检查。已专用放弃，或已成功确认且批次已闭合的 K8s completed MUST 拒绝任何新的原/repair/current-config 补处理；旧请求只可幂等读回原责任。重新全量对账 SHALL 使用新完整批次，不重开旧清理资格或预留。尚未确认完成的失败链和普通对象/WATCH历史补处理仍按原合同处理。默认使用原输入、Revision、固定节点或原 Pool 规则和凭据引用；更换为当前配置 MUST 显式选择且只在停用、无其他未完责任时允许。显式 repair 下可在后续 pending 保留时仅指定修复 Revision，仍须满足受限修复合同。
 
 #### Scenario: 重复提交补处理请求
 - **WHEN** 同一 request_id 被重复提交
 - **THEN** 返回同一补处理责任，不创建额外执行，也不修改原终态
 
 #### Scenario: 原版本不可用
-- **WHEN** 默认 replay 依赖的版本、Worker 或原内容不可用
+- **WHEN** 默认 replay 依赖的版本、固定节点身份、原路由规则或原内容缺失
 - **THEN** 返回明确不可重放原因，不静默使用当前版本或不完整输入
 
 #### Scenario: 重放已被后续越过的历史记录
@@ -241,7 +245,7 @@ skip/reset SHALL 要求 edit 权限、原因与幂等请求 ID，并记录操作
 - **AND** 调度不得改写持久账本、配额或输入上限，也不得通过读取大JSON来估计候选成本
 
 ### Requirement: 补处理保持路由来源与首批接收边界
-事件 Replay SHALL 默认采用原输入、Revision、路由、环境资源及凭据引用。current-config 须显式选择且已停用、无其他未完责任；repair 仅使用合法修复 Revision 并保留原路由。单条及批次 T2 MUST 取原 Activation 快照。生产中首次 Pool 交接在创建新责任前拒绝。
+事件 Replay SHALL 默认采用原输入、Revision、路由、环境资源及凭据引用。current-config 须显式选择且已停用、无其他未完责任；repair 仅使用合法修复 Revision 并保留原路由。单条及批次 T2 MUST 取原 Activation 快照。仅在持久选址模式为 reserved 且原准入条件满足时允许新 Pool 责任。
 
 #### Scenario: 幂等读回与新补处理
 - **WHEN** 已有请求重送或用户针对同一历史事件发起新的补处理
