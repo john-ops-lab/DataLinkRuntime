@@ -189,6 +189,16 @@ def test_contended_ha_renewal_requires_original_slot(
             identity.assert_live_control(
                 holder, ha_authority, instance_id=process.instance_id, instance_token=process._token
             )
+            # A live business fence permits renewal. Hold the same row as
+            # another writer so renewal must roll back and recheck the slot.
+            held_slot = holder.scalar(
+                text(
+                    "SELECT ha_slot FROM control_process_instances "
+                    "WHERE instance_id=:id FOR NO KEY UPDATE"
+                ),
+                {"id": process.instance_id},
+            )
+            assert held_slot == "a"
             if slot_after_contention != "a":
                 with pytest.raises(identity.ControlIdentityUnavailable):
                     process._cycle()
