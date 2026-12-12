@@ -1,7 +1,6 @@
 # DLR（DataLinkRuntime）Overall Architecture
 
-> Implementation baseline for this change: `v0.3.0` / `d28daabfe9e70a5d5db23fb62613c5c39222764b` (including Issue #130).
-> This document describes the currently implemented architecture. Historical stage contracts live in `docs/specs/README.md`, historical Specs and the Alembic migrations. New work is governed by the currently authorized GitHub Issue.
+> This guide starts with the default single-host Compose deployment. v0.9.0 adds [remote Workers and pool routing](worker-pool-routing.md) and [separately configured dual Control and HA infrastructure](releases/v0.9.0.md). The fixed-node and ACK examples below describe the default v3 path.
 
 ## 1. Component Overview
 
@@ -17,7 +16,7 @@
                                     └──────▲──────┘ └────┬──────────────┘
                                            │ Claim/renew │ dispatch
                                     ┌──────┴─────────────▼──────────────┐
-                                    │ worker (Python/Node.js/Java)     │
+                                    │ worker (Python/Node.js/JVM/Go)   │
                                     └───────────────────────────────────┘
 ```
 
@@ -59,7 +58,7 @@ Key fields:
 | `adapter_type` | `task / webhook` |
 | `run_mode` | `manual / schedule` for Task; unused by Webhook |
 | `latest_version_id` | the latest saved immutable Revision |
-| `runtime_worker_id` | the current run node |
+| `runtime_worker_id` | Fixed route target. Pool routes return null. See the attempt for the actual Worker. |
 | `template_scenario_slug / template_version` | legacy compatibility fields; both are null for newly copied Adapters |
 | `archived_at` | internal soft-delete marker; the current Web UI shows active Adapters only |
 
@@ -249,19 +248,20 @@ creations.
 
 ## 8. Runtime
 
-All three languages execute in a fresh sub-process and exchange JSON input/output
+The runtimes execute in isolation and exchange JSON input/output
 through files:
 
 - Python: version-scoped `.venv`;
 - JavaScript: version-scoped `node_modules` and an ESM harness;
 - Java: version-scoped Maven deps, classes and JVM.
+- [TypeScript and Go](issue138-typescript-go.md) use the compiler and runtime toolchains verified on the Worker.
 
 Dependency preparation is uniformly offline-first. stdout / stderr are uploaded
 incrementally and redacted; over-limit content is truncated per configuration.
 Oversized input is rejected outright without creating an Execution; oversized output
 keeps only the size, truncation flag and preview, never storing corrupted JSON.
 
-The execution order is `dispatch → durable Control Claim → private journal → ACK →
+The default v3 execution order is `dispatch → durable Control Claim → private journal → ACK →
 Sandbox`. ACK never waits for business completion; a post-ACK crash is recovered by
 database Attempt Lease/Fencing, Recovery, and a new generation. For every Attempt,
 the Sandbox applies hard CPU, memory, PID, tmpfs, and output bounds inside an exact
@@ -372,20 +372,14 @@ only.
 Currently absent: URL takeover, resident process model, RBAC,
 generic plugin system, workflow orchestration, a separate log system, AI
 auto-execution loop, user-level language preference, machine translation of user
-content, a third language, or a multi-node RabbitMQ HA cluster. Bounded Retry/Recovery
+content, or a third UI language. Bounded Retry/Recovery
 for one Execution does not expand into workflow retry.
 
 ## 14. Unified Execution and Recovery
 
-Ordinary ingress, retries, and Replay share Admission/Outbox/Attempt/Slot. Old HTTP
-execution polling, old execution reports, canary ingress, and migration/Cutover admin
-endpoints are removed. Internal wire protocol remains 3, but is not a deployment
-choice or UI concept. Adapter-private filesystem cleanup has its own cleanup API.
+Ordinary intake, retries and replay share Admission, Outbox, Attempt and Slot. Compose defaults to v3. Remote v4 Workers register stable identities and process instances separately. With reserved placement enabled, an execution may wait for capacity before assignment. Fixed targets stay fixed. Claim rechecks authorization and resources. A result receipt alone cannot prove physical cleanup or authorize message acknowledgement and capacity release.
 
-The historical Alembic chain remains. A new migration constrains the backend, states,
-generation, and Worker protocol to the sole mechanism and retires the old active-Execution
-index automatically. Fresh installs migrate an empty database; old runtime data causes
-an explicit refusal, never implicit conversion or deletion.
+Dual Control coordinates takeover through the same database. Revision 0097 stores encrypted claim recovery records. A peer can recover the original attempt after validating the same operation within its original deadline. Files and dependency materials require separate shared storage checks. See the [release and migration guide](releases/v0.9.0.md) for fresh installs, retaining v3, adopting old identities and upgrading registered v4 deployments.
 
 Recovery uses durable Outbox, Attempt Lease/Fencing, and same-runtime repair without
 falling back to an old executor. Test-version rollback uses a clean matching environment.

@@ -1,7 +1,6 @@
 # DLR（DataLinkRuntime）总体架构
 
-> 本变更实现基线：`v0.3.0` / `d28daabfe9e70a5d5db23fb62613c5c39222764b`（已包含 Issue #130）。
-> 本文档描述当前已经实现的架构；历史阶段合同见 `docs/specs/README.md`、历史 Specs 与 Alembic migration。新任务的目标以当前明确授权的 GitHub Issue 为准。
+> 本文以默认单机 Compose 部署为起点。v0.9.0 增加[跨主机 Worker 和池路由](worker-pool-routing.md)，以及独立配置的[双 Control 与基础设施高可用](releases/v0.9.0.md)。下文的固定节点和 ACK 顺序以默认 v3 为例。
 
 ## 1. 组件总览
 
@@ -17,7 +16,7 @@
                                     └──────▲──────┘ └────┬──────────────┘
                                            │ Claim/renew │ dispatch
                                     ┌──────┴─────────────▼──────────────┐
-                                    │ worker (Python/Node.js/Java)     │
+                                    │ worker (Python/Node.js/JVM/Go)   │
                                     └───────────────────────────────────┘
 ```
 
@@ -55,7 +54,7 @@ Credential 使用部署级 `DLR_MASTER_KEY` 派生的 Fernet key 加密。浏览
 | `adapter_type` | `task / webhook` |
 | `run_mode` | Task 的 `manual / schedule`；Webhook 不使用 |
 | `latest_version_id` | 最新已保存不可变 Revision |
-| `runtime_worker_id` | 当前运行节点 |
+| `runtime_worker_id` | 固定路由的节点 ID。池路由返回 null，实际节点见 Attempt |
 | `template_scenario_slug / template_version` | 历史兼容字段；新复制的 Adapter 两项均为空 |
 | `archived_at` | 内部软删除标记；当前 Web UI 只展示活跃 Adapter |
 
@@ -208,15 +207,16 @@ Workbench 层只有一个当前实时 watcher：
 
 ## 8. Runtime
 
-三种语言都在全新子进程中执行，并通过文件交换 JSON input/output：
+运行时在隔离环境内执行代码，通过文件交换 JSON 输入与输出。
 
 - Python：version-scoped `.venv`；
 - JavaScript：version-scoped `node_modules` 与 ESM harness；
 - Java：version-scoped Maven deps、classes 与 JVM。
+- [TypeScript 和 Go](issue138-typescript-go.md) 使用节点预检通过的编译与执行工具链。
 
 依赖准备统一 offline-first。stdout/stderr 增量上传并脱敏；超限按配置截断。input 超限直接拒绝且不创建 Execution；output 超限只保留大小、截断标记与 preview，不保存破坏的 JSON。
 
-执行正常顺序固定为 `dispatch → Control durable Claim → 私有 journal → ACK → Sandbox`。
+默认 v3 执行顺序为 `dispatch → Control durable Claim → 私有 journal → ACK → Sandbox`。
 ACK 不等待业务终态；ACK 后崩溃由数据库 Attempt Lease/Fencing、Recovery 和新 generation
 恢复。Sandbox 在 exact delegated Linux cgroup v2 subtree 内为每个 Attempt 建立 CPU、
 memory、pids、tmpfs 与 output 硬限制；非 Linux 或 preflight 不完整时 fail closed。
@@ -298,18 +298,13 @@ AI Provider 是部署外部依赖，不进入正式 Compose 拓扑。compose-smo
 ## 13. 明确边界
 
 当前不引入URL takeover、常驻进程模型、RBAC、通用插件系统、工作流
-编排、独立日志系统、AI 自动执行循环、用户级语言偏好、机器自动翻译用户内容、第三
-语言或 RabbitMQ 多节点 HA。单 Execution 的有界 Retry/Recovery 不扩张为工作流重试。
+编排、独立日志系统、AI 自动执行循环、用户级语言偏好、机器自动翻译用户内容、第三种界面语言。单 Execution 的有界 Retry/Recovery 不扩张为工作流重试。
 
 ## 14. 唯一执行机制与恢复
 
-普通入口、重试和 Replay 都使用同一个 Admission/Outbox/Attempt/Slot 合同。旧 HTTP
-任务领取、旧执行回报、canary 入口与迁移/Cutover 管理接口已移除；内部 wire protocol
-编号仍为 3，但不再是部署选项或用户界面概念。适配器目录清理使用独立 cleanup API。
+普通入口、重试和 Replay 共用 Admission、Outbox、Attempt 与 Slot。默认 Compose 使用 v3。选择 v4 远程运行时，稳定节点身份和进程实例分别登记。启用预留派发后，尚未选址的执行可以等待容量，固定目标不会自动改投。领取执行时再次核实授权和资源。结果回执本身不能证明物理清理完成，消息确认和释放容量还要满足相应条件。
 
-历史 Alembic 链保留，新迁移把 backend、状态、generation 和 Worker 协议约束收敛为
-唯一机制，并自动退役旧单活跃 Execution 索引。全新安装从空库迁移；发现旧机制数据
-时拒绝升级，不隐式转换或丢弃数据。
+双 Control 使用同一数据库协调接管。0097 保存加密的 Claim 恢复记录，另一节点在原期限内核对同一操作后可以恢复原 Attempt。文件与依赖材料需通过独立的共享存储预检。新安装、保留 v3、旧身份采用和已登记 v4 升级各有前提，见[版本与迁移说明](releases/v0.9.0.md)。
 
 运行恢复依赖持久 Outbox、Attempt Lease/Fencing 和同一机制的修复逻辑，不回退到旧
 执行器。测试版本回退采用对应版本的干净环境。宿主准备、启动顺序与诊断见
