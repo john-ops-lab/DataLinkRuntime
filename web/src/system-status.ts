@@ -149,15 +149,16 @@ export function missingWorkerCapabilities(worker: Worker): RequiredIsolationCapa
   );
 }
 
-/** A heartbeat alone is insufficient: execution and isolation capabilities must pass. */
 export function isWorkerExecutionReady(worker: Worker): boolean {
-  return (
-    worker.status === "online"
-    && worker.protocol_version === 3
-    && worker.isolation_preflight_status === "passed"
-    && worker.rabbitmq_execution_v3 === true
-    && missingWorkerCapabilities(worker).length === 0
-  );
+  if (worker.status !== "online" || worker.protocol_version !== 3
+      || worker.rabbitmq_execution_v3 !== true) {
+    return false;
+  }
+  if (worker.isolation_capabilities?.lite_python_v1 === true) {
+    return worker.capabilities.length === 1 && worker.capabilities[0] === "python";
+  }
+  return worker.isolation_preflight_status === "passed"
+    && missingWorkerCapabilities(worker).length === 0;
 }
 
 /** v4 is an administrator observation, never a substitute for Claim authority. */

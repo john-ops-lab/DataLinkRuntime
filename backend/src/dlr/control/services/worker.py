@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import BinaryIO, cast
@@ -27,6 +28,7 @@ from dlr.control.models import (
     WorkerCleanupRequest,
 )
 from dlr.control.schemas.worker import (
+    LITE_PYTHON_CAPABILITY,
     CleanupResult,
     CleanupTaskPayload,
     TaskInputFile,
@@ -298,6 +300,20 @@ def list_workers(session: Session) -> list[Worker]:
     return list(session.scalars(select(Worker).order_by(Worker.id.asc())).all())
 
 
+def lite_worker_enabled(
+    name: str, languages: list[str], capabilities: Mapping[str, object]
+) -> bool:
+    return (
+        capabilities.get(LITE_PYTHON_CAPABILITY) is True
+        and name == settings.lite_worker_name
+        and not settings.worker_remote_v4_enabled
+        and languages == ["python"]
+        and not any(
+            value is True for key, value in capabilities.items() if key != LITE_PYTHON_CAPABILITY
+        )
+    )
+
+
 def register_worker(session: Session, data: WorkerRegister) -> Worker:
     """Upsert by name: restarts reuse the existing row.
 
@@ -311,8 +327,12 @@ def register_worker(session: Session, data: WorkerRegister) -> Worker:
     worker_legacy_window.authorize_worker(session, worker)
     if settings.worker_remote_v4_enabled and protocol_version != 3:
         raise domain_error(409, "worker_protocol_incompatible", "Worker protocol is unavailable")
+    lite = data.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True
+    if lite and not lite_worker_enabled(data.name, data.capabilities, data.isolation_capabilities):
+        raise domain_error(409, "lite_worker_unavailable", "Python Lite Worker is not enabled")
     preflight_ready = isolation_capabilities_ready(data.isolation_capabilities)
-    preflight_status = "passed" if preflight_ready else "failed"
+    execution_ready = preflight_ready or lite
+    preflight_status = "unknown" if lite else "passed" if preflight_ready else "failed"
     if worker is None:
         worker = Worker(
             name=data.name,
@@ -323,7 +343,7 @@ def register_worker(session: Session, data: WorkerRegister) -> Worker:
             isolation_capabilities=data.isolation_capabilities,
             isolation_preflight_status=preflight_status,
             isolation_preflight_at=func.now(),
-            rabbitmq_execution_v3=preflight_ready,
+            rabbitmq_execution_v3=execution_ready,
         )
         session.add(worker)
     else:
@@ -333,6 +353,12 @@ def register_worker(session: Session, data: WorkerRegister) -> Worker:
                 "worker_identity_enrolled",
                 "Worker identity requires its individual credential",
             )
+        if (worker.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True) != lite:
+            raise domain_error(
+                409,
+                "worker_execution_mode_conflict",
+                "Use a new Worker name when changing execution mode",
+            )
         worker.status = "online"
         worker.last_heartbeat = func.now()
         worker.capabilities = data.capabilities
@@ -340,7 +366,7 @@ def register_worker(session: Session, data: WorkerRegister) -> Worker:
         worker.isolation_capabilities = cast(dict[str, object], data.isolation_capabilities)
         worker.isolation_preflight_status = preflight_status
         worker.isolation_preflight_at = func.now()
-        worker.rabbitmq_execution_v3 = preflight_ready
+        worker.rabbitmq_execution_v3 = execution_ready
         session.execute(
             update(WorkerCacheManagementOperation)
             .where(
@@ -375,12 +401,22 @@ def heartbeat(
     worker.status = "online"
     worker.last_heartbeat = func.now()
     if isolation_capabilities is not None:
+        was_lite = worker.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True
+        is_lite = isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True
+        if is_lite != was_lite:
+            raise domain_error(409, "worker_capabilities_changed", "Worker must register again")
         worker.isolation_capabilities = cast(dict[str, object], isolation_capabilities)
         if int(worker.protocol_version or 1) >= 3:
             ready = isolation_capabilities_ready(isolation_capabilities)
-            worker.isolation_preflight_status = "passed" if ready else "failed"
+            worker.isolation_preflight_status = (
+                "unknown" if is_lite else "passed" if ready else "failed"
+            )
             worker.isolation_preflight_at = func.now()
-            worker.rabbitmq_execution_v3 = ready
+            worker.rabbitmq_execution_v3 = (
+                lite_worker_enabled(worker.name, worker.capabilities, isolation_capabilities)
+                if is_lite
+                else ready
+            )
     session.commit()
 
 

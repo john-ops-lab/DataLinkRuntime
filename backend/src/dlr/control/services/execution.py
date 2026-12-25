@@ -34,6 +34,7 @@ from dlr.control.schemas.execution import (
     ExecutionResultReport,
     ExecutionSummary,
 )
+from dlr.control.schemas.worker import LITE_PYTHON_CAPABILITY
 from dlr.control.services.adapter import domain_error
 from dlr.control.services.execution_cancellation import (
     ExecutionLockTail,
@@ -194,6 +195,26 @@ def _create_pending_execution_locked(
     from dlr.control.services.builtin_package import snapshot as builtin_snapshot
 
     worker = session.get(Worker, target_worker_id) if target_worker_id is not None else None
+    if worker is not None and worker.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True:
+        from dlr.control.services.worker import lite_worker_enabled
+
+        version = session.get(AdapterVersion, version_id)
+        if not lite_worker_enabled(worker.name, worker.capabilities, worker.isolation_capabilities):
+            raise domain_error(409, "lite_worker_unavailable", "Python Lite Worker is not enabled")
+        if (
+            adapter.language != "python"
+            or version is None
+            or version.requirements.strip()
+            or dependency_check
+            or input_source_type == "managed_files"
+            or trigger not in {"manual", "schedule", "webhook"}
+        ):
+            raise domain_error(
+                409,
+                "lite_task_unsupported",
+                "Python Lite supports manual, scheduled and Webhook scripts with preinstalled "
+                "dependencies and JSON input only",
+            )
     remote = requires_worker_reservation or (
         settings.worker_remote_v4_enabled and (worker is None or worker.protocol_version == 4)
     )

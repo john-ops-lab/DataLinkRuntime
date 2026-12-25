@@ -36,6 +36,10 @@
 
 适配器目录将搜索、运行方式和状态放在同一区域。选「事件异常」可查看来源连接、处理受阻、修复中和额度不足的适配器。每行右侧显示当前状态。见 [#254](https://github.com/john-ops-lab/DataLinkRuntime/issues/254)。
 
+## Kubernetes Lite 部署
+
+DLR 1.0.0 支持在既有 Kubernetes 集群内部署全套服务。常驻 Lite Worker 以单槽位运行可信 Python API 采集脚本。[部署手册和离线镜像用法](deploy/kubernetes-lite/INSTALL.md) · [1.0.0 版本说明](docs/zh-CN/releases/v1.0.0.md)
+
 ## v0.9.0 有什么变化
 
 任务可以固定在能访问目标系统的主机上，也可以交给一组符合条件的 Worker。需要减少控制节点停机影响时，可部署两个 Control，共享执行状态，并按独立的基础设施指南配置故障接管。

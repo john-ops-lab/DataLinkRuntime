@@ -42,6 +42,7 @@ from dlr.control.schemas.adapter import (
     CloneRequest,
     VersionCreate,
 )
+from dlr.control.schemas.worker import LITE_PYTHON_CAPABILITY
 from dlr.control.services import adapter_runtime, worker_availability
 from dlr.control.services.execution_cancellation import (
     lock_nonterminal_executions,
@@ -850,6 +851,10 @@ def _delete_adapter_attempt(
     session.delete(adapter)
     cleanup_request_id = None
     for worker in cleanup_workers:
+        # Lite uses preinstalled dependencies and has no persistent
+        # per-Adapter cache. Attempt cleanup was settled above.
+        if worker.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True:
+            continue
         if finalize_v4 and worker.protocol_version == 4:
             continue
         cleanup = WorkerCleanupRequest(

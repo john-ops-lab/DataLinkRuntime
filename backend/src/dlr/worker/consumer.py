@@ -130,6 +130,7 @@ class V3Consumer:
         connection_parameters: pika.ConnectionParameters | None = None,
         connection_factory: Callable[..., Any] = pika.SelectConnection,
         runner: Callable[..., dict[str, Any]] = executor.run,
+        lite: bool = False,
     ) -> None:
         if config.execution_slots < 1:
             raise ValueError("execution_slots must be positive")
@@ -139,6 +140,7 @@ class V3Consumer:
         self._connection_parameters = connection_parameters
         self._runtime_settings = runtime_settings
         self._runner = runner
+        self._lite = lite
         self._stop = threading.Event()
         self._state_lock = threading.RLock()
         self._epoch_counter = 0
@@ -146,16 +148,21 @@ class V3Consumer:
         self._active_epoch: _ConnectionEpoch | None = None
         self._tickets: dict[int, SlotTicket] = {}
         sandbox_config = getattr(runtime_settings, "sandbox_config", None)
-        if sandbox_config is None:
-            raise sandbox.SandboxError("sandbox_linux_target_required")
-        envelope = getattr(runtime_settings, "resource_envelope", None)
-        if envelope is None:
-            envelope = sandbox.read_verified_resource_envelope(sandbox_config)
-        self._resource_budget = sandbox.ResourceBudget.from_verified_envelope(
-            sandbox_config,
-            config.execution_slots,
-            envelope,
-        )
+        self._resource_budget: sandbox.ResourceBudget | None = None
+        if lite:
+            if sandbox_config is not None or config.execution_slots != 1 or runner is executor.run:
+                raise ValueError("Python Lite requires a dedicated runner and one slot")
+        else:
+            if sandbox_config is None:
+                raise sandbox.SandboxError("sandbox_linux_target_required")
+            envelope = getattr(runtime_settings, "resource_envelope", None)
+            if envelope is None:
+                envelope = sandbox.read_verified_resource_envelope(sandbox_config)
+            self._resource_budget = sandbox.ResourceBudget.from_verified_envelope(
+                sandbox_config,
+                config.execution_slots,
+                envelope,
+            )
         self._pool = ThreadPoolExecutor(
             max_workers=config.execution_slots,
             thread_name_prefix="dlr-attempt",
@@ -883,8 +890,10 @@ class V3Consumer:
                         if isinstance(cleanup_summary, Mapping)
                         else None
                     )
-                    cleanup_completed = bool(
-                        isinstance(sandbox_summary, Mapping)
+                    cleanup_completed = (
+                        (result or {}).get("workspace_cleanup_status") == "completed"
+                        if self._lite
+                        else isinstance(sandbox_summary, Mapping)
                         and sandbox_summary.get("status") == "completed"
                     )
                     try:
