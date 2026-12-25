@@ -532,6 +532,9 @@ class Settings(BaseSettings):
 
     # The resource profile is only snapshotted in B1.  Real cgroup/namespace
     # enforcement remains a later Batch 3 capability gate.
+    lite_worker_name: str = Field(
+        default="", max_length=128, validation_alias="DLR_LITE_WORKER_NAME"
+    )
     sandbox_backend: str = Field(default="cgroup_v2", validation_alias="DLR_SANDBOX_BACKEND")
     sandbox_cpu_cores: float = Field(
         default=1.0,

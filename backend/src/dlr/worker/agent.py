@@ -27,6 +27,7 @@ from typing import Any
 
 from dlr.common.config import settings
 from dlr.common.platform_logging import configure_platform_logging
+from dlr.control.schemas.worker import LITE_PYTHON_CAPABILITY
 from dlr.worker import cgroup_namespace, executor, sandbox
 from dlr.worker import workspace as workspace_manager
 from dlr.worker.cache import CacheError
@@ -111,7 +112,8 @@ def _supports_java_runtime() -> bool:
 class WorkerConfig:
     """Worker settings read from environment variables (spec §8)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, lite: bool = False) -> None:
+        self.lite = lite
         self.control_url = os.environ.get("DLR_CONTROL_URL", "http://control:8000")
         self.token = os.environ.get("DLR_WORKER_TOKEN", "")
         self.name = os.environ.get("DLR_WORKER_NAME", "worker-1")
@@ -152,12 +154,16 @@ class WorkerConfig:
         self.attempt_journal_root = Path(
             os.environ.get("DLR_ATTEMPT_JOURNAL_ROOT", str(self.runtime_root / "attempt-journal"))
         )
-        self.sandbox_config = sandbox.SandboxConfig.from_environment()
+        if lite:
+            self.execution_slots = 1
+        self.sandbox_config = None if lite else sandbox.SandboxConfig.from_environment()
         self.isolation_capabilities = {key: False for key in ISOLATION_CAPABILITY_KEYS}
         self._verified_resource_envelope: sandbox.ResourceEnvelope | None = None
         self._preflight_completed = False
 
     def capabilities(self) -> list[str]:
+        if self.lite:
+            return ["python"]
         capabilities: list[str] = []
         if shutil.which("python") and shutil.which("uv"):
             capabilities.append("python")
@@ -213,6 +219,10 @@ class WorkerConfig:
         if self._preflight_completed:
             return
         self._preflight_completed = True
+        if self.lite:
+            self.isolation_capabilities = {LITE_PYTHON_CAPABILITY: True}
+            return
+        assert self.sandbox_config is not None
         # Do not retain environment-provided or stale capability claims while
         # the real probe is running.  An absent/malformed receipt is a failed
         # startup gate, never an invitation to register v3 as ready.
@@ -328,7 +338,7 @@ class Agent:
             logger.warning("cache governance disabled: %s", error.code)
         self._recover_cleanup_journals(worker_id)
         self._refresh_cache_journal_protection(worker_id, lifecycle)
-        if owner_bound:
+        if owner_bound and not self._config.lite:
             policy = getattr(self._config, "cache_policy", None) or CachePolicy.from_environment()
             version_cache = create_version_cache(self._config.runtime_root, policy=policy)
             self._cache_deletion_manager = CacheDeletionManager(
@@ -364,9 +374,12 @@ class Agent:
         )
         cleanup_thread.start()
         try:
-            if not self._registration_info.get("rabbitmq_execution_v3", False) or not all(
-                self._config.isolation_capabilities.get(key, False)
-                for key in ISOLATION_CAPABILITY_KEYS
+            if not self._registration_info.get("rabbitmq_execution_v3", False) or (
+                not self._config.lite
+                and not all(
+                    self._config.isolation_capabilities.get(key, False)
+                    for key in ISOLATION_CAPABILITY_KEYS
+                )
             ):
                 logger.warning("Worker isolation preflight failed; execution remains paused")
                 self._stop.wait()
@@ -385,8 +398,9 @@ class Agent:
         self._config.run_preflight()
         # This additive capability describes the cache protocol implementation,
         # independently of whether sandbox isolation was available at startup.
-        self._config.isolation_capabilities["cache_governance_v1"] = True
-        self._config.isolation_capabilities["cache_policy_control_v1"] = True
+        if not self._config.lite:
+            self._config.isolation_capabilities["cache_governance_v1"] = True
+            self._config.isolation_capabilities["cache_policy_control_v1"] = True
         backoff = 1.0
         while not self._stop.is_set():
             try:
@@ -419,6 +433,7 @@ class Agent:
 
     def _run_consumer(self, worker_id: int) -> None:
         from dlr.control.services import rabbitmq
+        from dlr.worker import lite_executor
 
         self._consumer = V3Consumer(
             ConsumerConfig(
@@ -432,6 +447,8 @@ class Agent:
             self._client,
             runtime_settings=self._config.runtime_settings(),
             connection_parameters=rabbitmq.connection_parameters(),
+            lite=self._config.lite,
+            runner=lite_executor.run if self._config.lite else executor.run,
         )
         self._consumer.run()
 
@@ -570,7 +587,7 @@ class Agent:
                 root / "sandbox-recovery",
                 runtime_root=self._config.runtime_root,
             )
-            if startup
+            if startup and self._config.sandbox_config is not None
             else {"inspected": 0, "completed": 0, "retained": 0}
         )
         if sandbox_counts["retained"]:
@@ -615,12 +632,15 @@ class Agent:
         delay = max(1.0, self._config.workspace_cleanup_interval_seconds)
         while not self._stop.is_set():
             try:
-                self._report_cache_snapshot(worker_id)
-                command = self._active_cache_command or self._client.claim_cache_command(worker_id)
-                if command is not None:
-                    self._active_cache_command = command
-                    if self._execute_cache_command(worker_id, command):
-                        self._active_cache_command = None
+                if not self._config.lite:
+                    self._report_cache_snapshot(worker_id)
+                    command = self._active_cache_command or self._client.claim_cache_command(
+                        worker_id
+                    )
+                    if command is not None:
+                        self._active_cache_command = command
+                        if self._execute_cache_command(worker_id, command):
+                            self._active_cache_command = None
                 self._recover_cleanup_journals(worker_id, startup=False)
                 self._recover_cache_deletions()
                 policy_manager = self._cache_policy_manager
@@ -1430,12 +1450,12 @@ class Agent:
         logger.error("gave up reporting cleanup %s after %s attempts", cleanup_id, REPORT_ATTEMPTS)
 
 
-def main() -> None:
+def main(*, lite: bool = False) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    config = WorkerConfig()
+    config = WorkerConfig(lite=lite)
     if not config.token:
         raise SystemExit("DLR_WORKER_TOKEN is not configured; refusing to start")
     # A SIGKILL does not run the prior Agent's finally block. Never let its
@@ -1447,7 +1467,8 @@ def main() -> None:
         [config.workspace_cleanup_journal_root, config.attempt_journal_root],
     ):
         try:
-            config.sandbox_config = cgroup_namespace.prepare(config.sandbox_config)
+            if config.sandbox_config is not None:
+                config.sandbox_config = cgroup_namespace.prepare(config.sandbox_config)
         except (sandbox.SandboxError, OSError) as error:
             cause = error.__cause__
             logger.error(

@@ -1,0 +1,222 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dlr-config
+data:
+  DLR_LITE_WORKER_NAME: python-lite
+  DLR_RABBITMQ_VHOST: /
+  DLR_RABBITMQ_MANAGEMENT_URL: http://rabbitmq:15672
+  DLR_CONTROL_URL: http://control:8000
+  DLR_WORKER_NAME: python-lite
+  DLR_RUNTIME_ROOT: /var/lib/dlr/lite-data/runtime
+  DLR_ARTIFACT_STORE_ROOT: /var/lib/dlr/control-data/artifacts
+  DLR_BUILTIN_PACKAGE_ROOT: /var/lib/dlr/control-data/builtin-packages
+  DLR_MANAGED_FILES_ENABLED: "false"
+  DLR_EVENT_SUBSCRIPTIONS_ENABLED: "false"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dlr-control-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 3Gi}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dlr-worker-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: control
+spec:
+  selector: {app: dlr-control}
+  ports:
+    - {name: http, port: 8000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dlr-control}
+  template:
+    metadata:
+      labels: {app: dlr-control}
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: migrate
+          image: dlr-control:dev
+          imagePullPolicy: IfNotPresent
+          command: [alembic, upgrade, head]
+          envFrom:
+            - configMapRef: {name: dlr-config}
+          env:
+            - name: DLR_RABBITMQ_URL
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_RABBITMQ_URL}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DATABASE_URL}
+      containers:
+        - name: control
+          image: dlr-control:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {containerPort: 8000}
+          envFrom:
+            - configMapRef: {name: dlr-config}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DATABASE_URL}
+            - name: DLR_RABBITMQ_URL
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_RABBITMQ_URL}
+            - name: DLR_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_ADMIN_TOKEN}
+            - name: DLR_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_WORKER_TOKEN}
+            - name: DLR_MASTER_KEY
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_MASTER_KEY}
+          readinessProbe:
+            httpGet: {path: /api/health, port: 8000}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/dlr/control-data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: dlr-control-data}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-lite
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dlr-worker-lite}
+  template:
+    metadata:
+      labels: {app: dlr-worker-lite}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: worker
+          image: dlr-control:dev
+          imagePullPolicy: IfNotPresent
+          command: [python, -c, "from dlr.worker.agent import main; main(lite=True)"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          envFrom:
+            - configMapRef: {name: dlr-config}
+          env:
+            - name: DLR_RABBITMQ_URL
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_RABBITMQ_URL}
+            - name: DLR_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: dlr-secrets, key: DLR_WORKER_TOKEN}
+            - {name: DLR_PLATFORM_LOG_ROOT, value: /var/lib/dlr/lite-data/logs}
+          readinessProbe:
+            exec: {command: [test, -f, /tmp/dlr-worker.ready]}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 1Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/dlr/lite-data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: dlr-worker-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector: {app: dlr-web}
+  ports:
+    - {name: http, port: 80}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dlr-web}
+  template:
+    metadata:
+      labels: {app: dlr-web}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: dlr-web:dev
+          imagePullPolicy: IfNotPresent
+          command: [sh, -ec]
+          args:
+            - mkdir -p /var/lib/dlr/platform-logs/web && exec /docker-entrypoint.sh nginx -g 'daemon off;'
+          ports:
+            - {containerPort: 80}
+          readinessProbe:
+            httpGet: {path: /, port: 80}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: account-web
+spec:
+  selector: {app: dlr-account-web}
+  ports:
+    - {name: http, port: 80}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: account-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dlr-account-web}
+  template:
+    metadata:
+      labels: {app: dlr-account-web}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: account-web
+          image: dlr-web:dev
+          imagePullPolicy: IfNotPresent
+          command: [sh, -ec]
+          args:
+            - mkdir -p /var/lib/dlr/platform-logs/account-web &&
+              exec /docker-entrypoint.sh nginx -c /etc/nginx/nginx-account.conf -g 'daemon off;'
+
+          ports:
+            - {containerPort: 80}
+          readinessProbe:
+            httpGet: {path: /, port: 80}

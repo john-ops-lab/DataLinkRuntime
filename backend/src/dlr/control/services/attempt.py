@@ -64,6 +64,7 @@ from dlr.control.schemas.reliable_runtime import (
     ResourceProfile,
     V3TaskPayload,
 )
+from dlr.control.schemas.worker import LITE_PYTHON_CAPABILITY
 from dlr.control.schemas.worker_pool import PoolRoute, RoutePreview
 from dlr.control.services import (
     admission,
@@ -416,6 +417,11 @@ def claim_dispatch(
         return _decision("PAUSE_CONSUMER", "placement_cutover_paused", retry_after_seconds=5)
     if not bool(worker.rabbitmq_execution_v3):
         return _decision("PAUSE_CONSUMER", "isolation_capability_missing", retry_after_seconds=30)
+    if worker.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True:
+        from dlr.control.services.worker import lite_worker_enabled
+
+        if not lite_worker_enabled(worker.name, worker.capabilities, worker.isolation_capabilities):
+            return _decision("PAUSE_CONSUMER", "lite_worker_unavailable", retry_after_seconds=30)
     if message.target_worker_id != worker_id:
         return _reject_dispatch(
             session, kind="dispatch_target_mismatch", message_id=message.message_id

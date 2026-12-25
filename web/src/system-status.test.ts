@@ -89,6 +89,17 @@ describe("system status aggregation", () => {
     }))).toBe(false);
   });
 
+  it("uses confirmed dispatch readiness for the dedicated Python Lite runtime", () => {
+    const lite = readyWorker({
+      capabilities: ["python"],
+      isolation_preflight_status: "unknown",
+      isolation_capabilities: { lite_python_v1: true },
+    });
+    expect(isWorkerExecutionReady(lite)).toBe(true);
+    expect(isWorkerExecutionReady({ ...lite, rabbitmq_execution_v3: false })).toBe(false);
+    expect(isWorkerExecutionReady({ ...lite, capabilities: ["python", "go"] })).toBe(false);
+  });
+
   it("maps all-ready, partially-ready, and unavailable fleets", () => {
     const ready = readyWorker();
     const unavailable = readyWorker({ id: 2, status: "offline" });
