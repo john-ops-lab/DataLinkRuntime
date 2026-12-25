@@ -38,7 +38,9 @@ fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 root="$scratch/$bundle"
-mkdir -p "$root/manifests"
+source_tree="$scratch/source"
+mkdir -p "$root/manifests" "$source_tree"
+git archive "$commit" | tar -x -C "$source_tree"
 control="docker.io/dlr-offline/control:$version"
 web="docker.io/dlr-offline/web:$version"
 postgres="docker.io/dlr-offline/postgres:$version"
@@ -47,9 +49,9 @@ source_postgres=$(awk '$1 == "image:" && $2 ~ /^postgres:/ {print $2}' deploy/ku
 source_rabbitmq=$(awk '$1 == "image:" && $2 ~ /^rabbitmq:/ {print $2}' deploy/kubernetes-lite/data.yaml)
 
 docker build --platform "$platform" --label "org.opencontainers.image.revision=$commit" \
-  --label "org.opencontainers.image.version=$version" -t "$control" -f docker/control.Dockerfile .
+  --label "org.opencontainers.image.version=$version" -t "$control" -f "$source_tree/docker/control.Dockerfile" "$source_tree"
 docker build --platform "$platform" --label "org.opencontainers.image.revision=$commit" \
-  --label "org.opencontainers.image.version=$version" -t "$web" -f docker/web.Dockerfile .
+  --label "org.opencontainers.image.version=$version" -t "$web" -f "$source_tree/docker/web.Dockerfile" "$source_tree"
 docker pull --platform "$platform" "$source_postgres"
 docker pull --platform "$platform" "$source_rabbitmq"
 docker tag "$source_postgres" "$postgres"
@@ -65,7 +67,7 @@ for image in "$control" "$web" "$postgres" "$rabbitmq"; do
     exit 1
   fi
   printf '%s ' "$image" >> "$root/IMAGE-MANIFEST.txt"
-  docker image inspect "$image" --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDigests}}' \
+  docker image inspect "$image" --format '{{.Id}} {{.Os}}/{{.Architecture}}' \
     >> "$root/IMAGE-MANIFEST.txt"
 done
 docker image save --platform "$platform" "$control" "$web" "$postgres" "$rabbitmq" > "$root/images.tar"

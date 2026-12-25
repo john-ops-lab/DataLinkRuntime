@@ -81,7 +81,7 @@ kubectl --context "$DLR_KUBE_CONTEXT" -n "$DLR_NAMESPACE" rollout status deploym
 kubectl --context "$DLR_KUBE_CONTEXT" -n "$DLR_NAMESPACE" get pods,pvc
 ```
 
-确认六个 Pod 各为 `1/1`，四个 PVC 为 `Bound`。Control 的 `migrate` init container 执行数据库迁移。在两个终端分别打开本地端口转发。
+确认六个 Pod 各为 `1/1`，四个 PVC 为 `Bound`。Control 的 `migrate` init container 执行数据库迁移。在两个终端分别打开本地端口转发。每个终端都先设置第 3 节的 `DLR_KUBE_CONTEXT` 和 `DLR_NAMESPACE`。
 
 ```sh
 kubectl --context "$DLR_KUBE_CONTEXT" -n "$DLR_NAMESPACE" port-forward svc/web 18080:80
