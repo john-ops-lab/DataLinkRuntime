@@ -1,4 +1,6 @@
-# Kubernetes Lite 部署
+# Kubernetes Lite 本地开发部署
+
+使用发布介质安装请参考[离线部署手册](INSTALL.md)。
 
 将 Control、管理端、账号端、PostgreSQL、RabbitMQ 和一个常驻 Python Worker 部署到同一 Kubernetes 命名空间。需要能够拉取镜像的集群、可动态分配 PVC 的默认 StorageClass，以及从 Worker 到采集源和写入目标的网络连通性。
 

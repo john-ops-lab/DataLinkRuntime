@@ -36,6 +36,10 @@ For example, to sync a cloud inventory into a CMDB, start with one host record a
 
 The adapter catalog groups search, run mode, and status. Choose **Event issues** to find source errors, blocked processing, repairs, and capacity pauses. Each row shows the current status on the right. See [#254](https://github.com/john-ops-lab/DataLinkRuntime/issues/254).
 
+## Kubernetes Lite deployment
+
+DataLinkRuntime 1.0.0 runs the full stack on an existing Kubernetes cluster. A persistent Lite Worker runs trusted Python API collection scripts one at a time. [Deployment and offline images (Chinese)](deploy/kubernetes-lite/INSTALL.md) · [1.0.0 release notes](docs/en/releases/v1.0.0.md)
+
 ## What's new in v0.9.0
 
 Pin an adapter to a machine with access to its destination, or let a pool select a qualified Worker. To reduce the impact of a Control outage, two Control instances can share execution state and take over work with separately configured infrastructure.

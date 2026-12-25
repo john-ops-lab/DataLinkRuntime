@@ -353,6 +353,12 @@ def register_worker(session: Session, data: WorkerRegister) -> Worker:
                 "worker_identity_enrolled",
                 "Worker identity requires its individual credential",
             )
+        if (worker.isolation_capabilities.get(LITE_PYTHON_CAPABILITY) is True) != lite:
+            raise domain_error(
+                409,
+                "worker_execution_mode_conflict",
+                "Use a new Worker name when changing execution mode",
+            )
         worker.status = "online"
         worker.last_heartbeat = func.now()
         worker.capabilities = data.capabilities

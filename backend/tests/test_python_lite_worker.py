@@ -60,6 +60,13 @@ def test_lite_executes_python_with_bound_credentials(
 ) -> None:
     monkeypatch.setenv("DLR_WORKER_TOKEN", "must-not-reach-the-adapter")
     config = RuntimeSettings(tmp_path, 10, 10)
+    observed_logs: list[bool] = []
+
+    def observe_progress(stdout: str, stderr: str) -> bool:
+        if stdout:
+            observed_logs.append(bool(list(tmp_path.rglob(".log"))))
+        return False
+
     result = run(
         _payload(
             "import os\n"
@@ -68,12 +75,35 @@ def test_lite_executes_python_with_bound_credentials(
             "    return {'name': value['name'], 'worker_token': os.getenv('DLR_WORKER_TOKEN')}\n"
         ),
         config,
+        progress_callback=observe_progress,
     )
     assert result["status"] == "succeeded", result
     assert result["output"] == {"name": "vm0", "worker_token": None}
     assert "mock-business-token" not in result["stdout"]
+    assert observed_logs and not any(observed_logs)
     assert result["workspace_cleanup_status"] == "completed"
     assert not workspace_path(tmp_path, 1, attempt_id=2).exists()
+
+
+@pytest.mark.parametrize("lite_first", [True, False])
+def test_worker_name_cannot_change_execution_mode(
+    api_client: Any, monkeypatch: pytest.MonkeyPatch, lite_first: bool
+) -> None:
+    monkeypatch.setattr(settings, "lite_worker_name", "python-lite")
+    headers = {"Authorization": f"Bearer {settings.worker_token}"}
+    payload = {"name": "python-lite", "protocol_version": 3, "capabilities": ["python"]}
+    lite_flags = {LITE_PYTHON_CAPABILITY: True}
+    original = payload | {"isolation_capabilities": lite_flags if lite_first else {}}
+    switched = payload | {"isolation_capabilities": {} if lite_first else lite_flags}
+    endpoint = "/api/workers/register"
+    registered = api_client.post(endpoint, headers=headers, json=original)
+    assert registered.status_code == 200
+    rejected = api_client.post(endpoint, headers=headers, json=switched)
+    assert rejected.status_code == 409
+    assert "worker_execution_mode_conflict" in rejected.text
+    retried = api_client.post(endpoint, headers=headers, json=original)
+    assert retried.status_code == 200
+    assert retried.json()["id"] == registered.json()["id"]
 
 
 def test_lite_times_out_and_runs_next_task(tmp_path: Path) -> None:

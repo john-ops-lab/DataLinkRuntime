@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from dlr.control.schemas.reliable_runtime import V3TaskPayload
@@ -102,7 +103,7 @@ def run(
 
         code, timed_out, cancelled, logs = executor._wait_with_progress(
             child,
-            root / ".log",
+            Path(os.devnull),
             min(task.execution_timeout_seconds, profile.execution_timeout_seconds),
             progress_callback,
             secret_values,
