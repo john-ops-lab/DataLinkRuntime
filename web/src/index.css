@@ -712,6 +712,34 @@ body {
   margin-bottom: 8px;
 }
 
+.live-log-tabs > .ant-tabs-nav::before {
+  border-bottom-color: #30363d;
+}
+
+/* 给首尾页签的键盘焦点框留出空间，避免被导航栏裁切。 */
+.live-log-tabs > .ant-tabs-nav .ant-tabs-nav-wrap {
+  margin-inline: -4px;
+  padding-inline: 4px;
+}
+
+.live-log-tabs > .ant-tabs-nav .ant-tabs-tab {
+  color: #c9d1d9;
+}
+
+.live-log-tabs > .ant-tabs-nav .ant-tabs-tab:hover {
+  color: #79c0ff;
+}
+
+.live-log-tabs > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-btn,
+.live-log-tabs > .ant-tabs-nav .ant-tabs-tab-btn:focus:not(:focus-visible),
+.live-log-tabs > .ant-tabs-nav .ant-tabs-tab-btn:active {
+  color: #58a6ff;
+}
+
+.live-log-tabs > .ant-tabs-nav .ant-tabs-ink-bar {
+  background: #58a6ff;
+}
+
 .live-log-tabs > .ant-tabs-content-holder,
 .live-log-tabs .ant-tabs-content,
 .live-log-tabs .ant-tabs-tabpane-active {
