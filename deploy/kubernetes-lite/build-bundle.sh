@@ -25,6 +25,7 @@ if [ -n "$(git status --porcelain)" ]; then
   echo "Build from a clean source checkout" >&2
   exit 1
 fi
+command -v helm >/dev/null || { echo "Helm is required to package the chart" >&2; exit 1; }
 commit=$(git rev-parse HEAD)
 platform="linux/$arch"
 bundle="DataLinkRuntime-$version-k8s-$arch"
@@ -39,14 +40,27 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 root="$scratch/$bundle"
 source_tree="$scratch/source"
-mkdir -p "$root/manifests" "$source_tree"
+mkdir -p "$root/manifests" "$root/helm" "$source_tree"
 git archive "$commit" | tar -x -C "$source_tree"
+legacy_dir="$source_tree/deploy/kubernetes-lite"
+helm_dir="$source_tree/deploy/helm"
+chart_values="$helm_dir/datalinkruntime/values.yaml"
+sed "s/kubernetes.io\/arch: arm64/kubernetes.io\/arch: $arch/" "$chart_values" > "$chart_values.tmp"
+mv "$chart_values.tmp" "$chart_values"
+helm package "$helm_dir/datalinkruntime" --version "$version" --app-version "$version" \
+  --destination "$root/helm"
+cp "$helm_dir"/{ingress-account.example.yaml,containerd-hosts.example.toml,create-secrets.py,publish-images.sh} "$root/helm/"
+for values in values-private-registry.yaml values-preloaded.yaml; do
+  sed "s/kubernetes.io\/arch: arm64/kubernetes.io\/arch: $arch/" "$helm_dir/$values" > "$root/helm/$values"
+done
+sed -e "s/DLR_VERSION=1\.0\.1/DLR_VERSION=$version/" -e "s/DLR_ARCH=arm64/DLR_ARCH=$arch/" \
+  "$helm_dir/INSTALL.md" > "$root/helm/INSTALL.md"
 control="docker.io/dlr-offline/control:$version"
 web="docker.io/dlr-offline/web:$version"
 postgres="docker.io/dlr-offline/postgres:$version"
 rabbitmq="docker.io/dlr-offline/rabbitmq:$version"
-source_postgres=$(awk '$1 == "image:" && $2 ~ /^postgres:/ {print $2}' deploy/kubernetes-lite/data.yaml)
-source_rabbitmq=$(awk '$1 == "image:" && $2 ~ /^rabbitmq:/ {print $2}' deploy/kubernetes-lite/data.yaml)
+source_postgres=$(awk '$1 == "image:" && $2 ~ /^postgres:/ {print $2}' "$legacy_dir/data.yaml")
+source_rabbitmq=$(awk '$1 == "image:" && $2 ~ /^rabbitmq:/ {print $2}' "$legacy_dir/data.yaml")
 
 docker build --platform "$platform" --label "org.opencontainers.image.revision=$commit" \
   --label "org.opencontainers.image.version=$version" -t "$control" -f "$source_tree/docker/control.Dockerfile" "$source_tree"
@@ -72,11 +86,11 @@ for image in "$control" "$web" "$postgres" "$rabbitmq"; do
 done
 docker image save --platform "$platform" "$control" "$web" "$postgres" "$rabbitmq" > "$root/images.tar"
 
-cp deploy/kubernetes-lite/{kustomization.yaml,app.yaml,data.yaml} "$root/manifests/"
-cp deploy/kubernetes-lite/INSTALL.md "$root/INSTALL.md"
-cp deploy/kubernetes-lite/collect-example.py "$root/collect-example.py"
-cp deploy/kubernetes-lite/THIRD-PARTY.md "$root/THIRD-PARTY.md"
-cp LICENSE "$root/LICENSE"
+cp "$legacy_dir"/{kustomization.yaml,app.yaml,data.yaml} "$root/manifests/"
+sed -e "s/1\.0\.0/$version/g" -e "s/-k8s-arm64/-k8s-$arch/g" \
+  "$legacy_dir/INSTALL.md" > "$root/INSTALL.md"
+cp "$legacy_dir"/{collect-example.py,THIRD-PARTY.md} "$root/"
+cp "$source_tree/LICENSE" "$root/LICENSE"
 export DLR_BUNDLE_CONTROL="$control" DLR_BUNDLE_WEB="$web" DLR_BUNDLE_POSTGRES="$postgres"
 export DLR_BUNDLE_RABBITMQ="$rabbitmq" DLR_BUNDLE_ROOT="$root"
 python3 - <<'PY'
@@ -114,8 +128,10 @@ checksum() {
 }
 (
   cd "$root"
-  checksum images.tar IMAGE-MANIFEST.txt INSTALL.md THIRD-PARTY.md LICENSE collect-example.py \
-    manifests/app.yaml manifests/data.yaml manifests/kustomization.yaml > SHA256SUMS.txt
+  find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort |
+    while IFS= read -r file; do
+      checksum "${file#./}"
+    done > SHA256SUMS.txt
 )
 tar -czf "$scratch/$bundle.tar.gz" -C "$scratch" "$bundle"
 (

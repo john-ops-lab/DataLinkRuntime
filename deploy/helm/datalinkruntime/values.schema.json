@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["existingSecret", "images", "persistence"],
+  "properties": {
+    "existingSecret": { "$ref": "#/definitions/dnsName" },
+    "images": {
+      "type": "object",
+      "required": ["repositoryPrefix", "pullPolicy"],
+      "properties": {
+        "repositoryPrefix": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+$"
+        },
+        "tag": { "type": "string", "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": { "name": { "$ref": "#/definitions/dnsName" } }
+      }
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "persistence": {
+      "type": "object",
+      "required": ["postgres", "rabbitmq", "control", "worker"],
+      "properties": {
+        "storageClassName": { "type": "string" },
+        "postgres": { "$ref": "#/definitions/storageSize" },
+        "rabbitmq": { "$ref": "#/definitions/storageSize" },
+        "control": { "$ref": "#/definitions/storageSize" },
+        "worker": { "$ref": "#/definitions/storageSize" }
+      }
+    }
+  },
+  "definitions": {
+    "dnsName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "storageSize": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+    }
+  }
+}

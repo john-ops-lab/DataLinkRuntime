@@ -1,0 +1,10 @@
+apiVersion: v2
+name: datalinkruntime
+description: DataLinkRuntime Kubernetes Lite for trusted Python adapters
+type: application
+version: 1.0.1
+appVersion: "1.0.1"
+kubeVersion: ">=1.26.0-0"
+home: https://github.com/john-ops-lab/DataLinkRuntime
+sources:
+  - https://github.com/john-ops-lab/DataLinkRuntime

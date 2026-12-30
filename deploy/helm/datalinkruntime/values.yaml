@@ -1,0 +1,31 @@
+# The release image bundle publishes all four images under the same version.
+images:
+  repositoryPrefix: docker.io/dlr-offline
+  tag: ""
+  pullPolicy: Never
+
+# Supply Secret names from the release namespace. Helm stores no Secret values.
+existingSecret: dlr-secrets
+imagePullSecrets: []
+
+nodeSelector:
+  kubernetes.io/os: linux
+  kubernetes.io/arch: arm64
+
+persistence:
+  # Empty uses the cluster's default dynamic StorageClass.
+  storageClassName: ""
+  postgres: 5Gi
+  rabbitmq: 3Gi
+  control: 3Gi
+  worker: 2Gi
+
+worker:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+      ephemeral-storage: 1Gi

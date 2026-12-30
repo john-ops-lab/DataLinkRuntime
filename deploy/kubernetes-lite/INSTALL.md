@@ -1,5 +1,7 @@
 # DataLinkRuntime 1.0.0 Kubernetes Lite 离线部署手册
 
+Helm 安装、私库上传与拉取凭据见随包的 `helm/INSTALL.md`，也可查阅[代码仓库的 Helm 部署手册](https://github.com/john-ops-lab/DataLinkRuntime/blob/main/deploy/helm/INSTALL.md)。
+
 ## 1. 准备目标集群
 
 本手册用于在已有 Kubernetes 集群中新安装 DLR。整套部署包括 Web、Account Web、Control、一个 Python Lite Worker、PostgreSQL 和 RabbitMQ。需要命名空间内的部署权限、默认动态 StorageClass，以及能为四个 PVC 分配存储。默认请求合计 13 GiB，另预留镜像和运行空间。
@@ -10,7 +12,7 @@ Python Lite 面向内部可信脚本。每个任务在同一个 Worker Pod 内�
 
 ## 2. 校验与导入
 
-以 ARM64 包为例。在目标节点或集群运维机执行以下命令。压缩包中包含四个镜像，Control 和 Lite Worker 共用一个，两个 Web 入口共用一个，另外两个为 PostgreSQL 与 RabbitMQ。
+以所下载的镜像包为准。在目标节点或集群运维机执行以下命令。压缩包中包含四个镜像，Control 和 Lite Worker 共用一个，两个 Web 入口共用一个，另外两个为 PostgreSQL 与 RabbitMQ。
 
 ```sh
 sha256sum -c DataLinkRuntime-1.0.0-k8s-arm64.tar.gz.sha256
@@ -33,7 +35,7 @@ sudo ctr --namespace k8s.io images import images.tar
 docker image load -i images.tar
 
 # Mac 开发环境使用 Colima 提供的 Docker
-docker --context colima-dlr-k8s image load -i images.tar
+docker --context your-docker-context image load -i images.tar
 ```
 
 检查镜像名与 `IMAGE-MANIFEST.txt` 一致。清单设置 `imagePullPolicy: Never`，使用本节点已导入的镜像。集中分发时，可将镜像推送到内部镜像库，在部署清单中更新全部镜像地址和拉取策略，并按需配置拉取凭据。建议为更新使用新版本标签，保留上一版介质。
@@ -43,7 +45,7 @@ docker --context colima-dlr-k8s image load -i images.tar
 将 `DLR_KUBE_CONTEXT` 换成目标 Kubernetes context，确认节点与默认 StorageClass。以下命令为**空命名空间**生成随机密钥。重复部署沿用原 Secret 和 PVC。若选择其他命名空间，后续命令统一用同一名称。
 
 ```sh
-DLR_KUBE_CONTEXT=colima-dlr-k8s
+DLR_KUBE_CONTEXT=your-kube-context
 DLR_NAMESPACE=dlr-lite
 kubectl --context "$DLR_KUBE_CONTEXT" get nodes,storageclass
 kubectl --context "$DLR_KUBE_CONTEXT" create namespace "$DLR_NAMESPACE"

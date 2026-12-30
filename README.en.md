@@ -38,7 +38,7 @@ The adapter catalog groups search, run mode, and status. Choose **Event issues**
 
 ## Kubernetes Lite deployment
 
-DataLinkRuntime 1.0.0 runs the full stack on an existing Kubernetes cluster. A persistent Lite Worker runs trusted Python API collection scripts one at a time. [Deployment and offline images (Chinese)](deploy/kubernetes-lite/INSTALL.md) · [1.0.0 release notes](docs/en/releases/v1.0.0.md)
+Install the DLR stack with Helm in an existing Kubernetes cluster. The Lite Worker runs trusted Python scripts one at a time. Install from a private registry or preload images on the nodes. [Helm installation guide (Chinese)](deploy/helm/INSTALL.md) · [1.0.1 release notes](docs/en/releases/v1.0.1.md) · [Existing Kustomize workflow (Chinese)](deploy/kubernetes-lite/INSTALL.md)
 
 ## What's new in v0.9.0
 
