@@ -38,7 +38,7 @@
 
 ## Kubernetes Lite 部署
 
-DLR 1.0.0 支持在既有 Kubernetes 集群内部署全套服务。常驻 Lite Worker 以单槽位运行可信 Python API 采集脚本。[部署手册和离线镜像用法](deploy/kubernetes-lite/INSTALL.md) · [1.0.0 版本说明](docs/zh-CN/releases/v1.0.0.md)
+在既有 Kubernetes 集群用 Helm 安装全套 DLR。常驻 Lite Worker 单槽位运行可信 Python API 采集脚本。支持私有仓库拉取和节点预导入镜像。[Helm 安装手册](deploy/helm/INSTALL.md) · [1.0.1 版本说明](docs/zh-CN/releases/v1.0.1.md) · [原有 Kustomize 方式](deploy/kubernetes-lite/INSTALL.md)
 
 ## v0.9.0 有什么变化
 

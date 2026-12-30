@@ -1,0 +1,10 @@
+images:
+  repositoryPrefix: docker.io/dlr-offline
+  pullPolicy: Never
+
+imagePullSecrets: []
+existingSecret: dlr-secrets
+
+nodeSelector:
+  kubernetes.io/os: linux
+  kubernetes.io/arch: arm64

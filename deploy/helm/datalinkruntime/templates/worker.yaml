@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-lite
+  labels:
+    {{- include "datalinkruntime.releaseLabel" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: dlr-worker-lite, app.kubernetes.io/instance: {{ .Release.Name | quote }}}
+  template:
+    metadata:
+      labels: {app: dlr-worker-lite, app.kubernetes.io/instance: {{ .Release.Name | quote }}}
+    spec:
+      {{- include "datalinkruntime.podSettings" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: worker
+          image: {{ include "datalinkruntime.image" (dict "root" $ "component" "control") | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [python, -c, "from dlr.worker.agent import main; main(lite=True)"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          envFrom:
+            - configMapRef: {name: dlr-config}
+          env:
+            - name: DLR_RABBITMQ_URL
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.existingSecret | quote }}, key: DLR_RABBITMQ_URL}
+            - name: DLR_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.existingSecret | quote }}, key: DLR_WORKER_TOKEN}
+            - {name: DLR_PLATFORM_LOG_ROOT, value: /var/lib/dlr/lite-data/logs}
+          readinessProbe:
+            exec: {command: [test, -f, /tmp/dlr-worker.ready]}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/dlr/lite-data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: dlr-worker-data}

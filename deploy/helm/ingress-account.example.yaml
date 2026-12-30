@@ -1,0 +1,21 @@
+# Optional. Deploy in the DLR release namespace after adapting class, host and certificate.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dlr-account
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [dlr.example.com]
+      secretName: dlr-account-tls
+  rules:
+    - host: dlr.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: account-web
+                port:
+                  number: 80

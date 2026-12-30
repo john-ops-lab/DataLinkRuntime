@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dlr-config
+  labels:
+    {{- include "datalinkruntime.releaseLabel" . | nindent 4 }}
+data:
+  DLR_LITE_WORKER_NAME: python-lite
+  DLR_RABBITMQ_VHOST: /
+  DLR_RABBITMQ_MANAGEMENT_URL: http://rabbitmq:15672
+  DLR_CONTROL_URL: http://control:8000
+  DLR_WORKER_NAME: python-lite
+  DLR_RUNTIME_ROOT: /var/lib/dlr/lite-data/runtime
+  DLR_ARTIFACT_STORE_ROOT: /var/lib/dlr/control-data/artifacts
+  DLR_BUILTIN_PACKAGE_ROOT: /var/lib/dlr/control-data/builtin-packages
+  DLR_MANAGED_FILES_ENABLED: "false"
+  DLR_EVENT_SUBSCRIPTIONS_ENABLED: "false"
+{{- range $component, $size := dict "control" .Values.persistence.control "worker" .Values.persistence.worker }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dlr-{{ $component }}-data
+  labels:
+    {{- include "datalinkruntime.releaseLabel" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $.Values.persistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+{{- end }}

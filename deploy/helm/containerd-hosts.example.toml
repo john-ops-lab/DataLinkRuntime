@@ -1,0 +1,7 @@
+# Save as hosts.toml under the runtime registry configuration directory for the actual registry host.
+# Replace the host and CA path. Configure containerd to read that directory on each eligible node.
+server = "https://registry.example.com"
+
+[host."https://registry.example.com"]
+  capabilities = ["pull", "resolve"]
+  ca = "/etc/containerd/certs.d/registry.example.com/ca.crt"
